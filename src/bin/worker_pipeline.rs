@@ -59,7 +59,7 @@ fn main() {
     let mut writer = BufWriter::with_capacity(1 << 20, stdout.lock());
 
     // 1. 读 Init 消息
-    let (pipeline_name, params, oo_params, trading_days, out_expected_len) =
+    let (pipeline_name, params, oo_params, trading_days, expected_len) =
         match ipc_read_task(&mut reader) {
             Ok(Some(TaskMessage::Init {
                 pipeline_name,
@@ -73,9 +73,6 @@ fn main() {
                 std::process::exit(1);
             }
         };
-    let expected_len =
-        rust_pyfunc::funnel_mask::current_raw_full_len().unwrap_or(out_expected_len);
-    let keep_cols = rust_pyfunc::funnel_mask::current_keep_cols();
 
     // 回复 Ready
     let ready = match parent_pid {
@@ -176,10 +173,6 @@ fn main() {
 
                 match result {
                     Ok(vals) => {
-                        let vals = match keep_cols.as_deref() {
-                            Some(cols) => rust_pyfunc::funnel_mask::project_row_f32(&vals, cols),
-                            None => vals,
-                        };
                         let msg = match shm_slot
                             .as_mut()
                             .and_then(|s| s.write_stock_f32(&vals).ok())
@@ -359,15 +352,9 @@ fn main() {
 
                 match result {
                     Ok(CrossOut::Flat(codes, vals)) => {
-                        let vals = match keep_cols.as_deref() {
-                            Some(cols) => {
-                                rust_pyfunc::funnel_mask::project_flat_f32(&vals, expected_len, cols)
-                            }
-                            None => vals,
-                        };
                         let shm_written = shm_slot
                             .as_mut()
-                            .and_then(|s| s.write_day_flat(&codes, &vals, out_expected_len).ok().flatten());
+                            .and_then(|s| s.write_day_flat(&codes, &vals, expected_len).ok().flatten());
                         let msg = match shm_written {
                             Some((slot_cap, used_bytes)) => {
                                 drop(vals);
@@ -380,7 +367,7 @@ fn main() {
                             }
                             None => {
                                 let batch: Vec<TaskResult> = vals
-                                    .chunks(out_expected_len)
+                                    .chunks(expected_len)
                                     .zip(codes.into_iter())
                                     .map(|(facs, code)| TaskResult {
                                         date,
@@ -396,16 +383,10 @@ fn main() {
                             break;
                         }
                     }
-                    Ok(CrossOut::Batch(mut batch)) => {
-                        if let Some(cols) = keep_cols.as_deref() {
-                            for item in &mut batch {
-                                item.facs =
-                                    rust_pyfunc::funnel_mask::project_row_f32(&item.facs, cols);
-                            }
-                        }
+                    Ok(CrossOut::Batch(batch)) => {
                         let shm_written = shm_slot
                             .as_mut()
-                            .and_then(|s| s.write_day_batch(&batch, out_expected_len).ok().flatten());
+                            .and_then(|s| s.write_day_batch(&batch, expected_len).ok().flatten());
                         let msg = match shm_written {
                             Some((slot_cap, used_bytes)) => {
                                 drop(batch);

@@ -534,51 +534,6 @@ fn nan_vec(len: usize) -> Vec<f32> {
     vec![f32::NAN; len]
 }
 
-/// 解析两阶段漏斗可选参数（优先显式命名参数，其次从 `params` 字典提取 `active_modules` / `keep_col_indices` / `full_result_length`）。
-fn resolve_funnel_args(
-    py: Python<'_>,
-    params: Option<&PyObject>,
-    mut active_modules: Option<Vec<String>>,
-    mut keep_col_indices: Option<Vec<usize>>,
-    mut full_result_length: Option<usize>,
-    expected_result_length: usize,
-) -> PyResult<(Option<Vec<String>>, Option<Vec<usize>>, Option<usize>)> {
-    if let Some(obj) = params {
-        if let Ok(dict) = obj.as_ref(py).downcast::<pyo3::types::PyDict>() {
-            if active_modules.is_none() {
-                if let Some(v) = dict.get_item("active_modules") {
-                    if !v.is_none() {
-                        active_modules = Some(v.extract::<Vec<String>>()?);
-                    }
-                }
-            }
-            if keep_col_indices.is_none() {
-                if let Some(v) = dict.get_item("keep_col_indices") {
-                    if !v.is_none() {
-                        keep_col_indices = Some(v.extract::<Vec<usize>>()?);
-                    }
-                }
-            }
-            if full_result_length.is_none() {
-                if let Some(v) = dict.get_item("full_result_length") {
-                    if !v.is_none() {
-                        full_result_length = Some(v.extract::<usize>()?);
-                    }
-                }
-            }
-        }
-    }
-    if let Some(ref cols) = keep_col_indices {
-        if cols.len() != expected_result_length {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "keep_col_indices 长度 ({}) 必须与 expected_result_length ({expected_result_length}) 一致",
-                cols.len()
-            )));
-        }
-    }
-    Ok((active_modules, keep_col_indices, full_result_length))
-}
-
 /// Python 入口：run_factor_pipeline。
 ///
 /// 参数：
@@ -689,8 +644,7 @@ fn validate_direct_write_options(
     params=None, update_mode=None, bind_cores=true, backup_batch_size=None, progress_log=None, mode=None,
     export_names=None, export_dir=None, export_n_jobs=80,
     store_dir=None, store_factor_names=None, data_root=None,
-    incremental_projection=None, direct_write=None, write_buffer_gb=32.0,
-    active_modules=None, keep_col_indices=None, full_result_length=None
+    incremental_projection=None, direct_write=None, write_buffer_gb=32.0
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn run_factor_pipeline(
@@ -715,26 +669,8 @@ pub fn run_factor_pipeline(
     incremental_projection: Option<bool>,
     direct_write: Option<bool>,
     write_buffer_gb: f64,
-    active_modules: Option<Vec<String>>,
-    keep_col_indices: Option<Vec<usize>>,
-    full_result_length: Option<usize>,
 ) -> PyResult<PyObject> {
     let py = unsafe { Python::assume_gil_acquired() };
-
-    let (eff_mods, eff_keep_cols, eff_full_len) = resolve_funnel_args(
-        py,
-        params.as_ref(),
-        active_modules,
-        keep_col_indices,
-        full_result_length,
-        expected_result_length,
-    )?;
-    let _funnel_guard = crate::funnel_mask::set_funnel_filter(
-        eff_mods.as_deref(),
-        eff_keep_cols.as_deref(),
-        eff_full_len,
-    )
-    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
 
     // Level2 数据目录覆盖：进程内生效到本函数结束；worker 子进程通过环境变量透传。
     let _data_root_guard = crate::data_paths::set_level2_root(data_root.as_deref());
@@ -1024,9 +960,7 @@ pub fn run_factor_pipeline(
                 }
 
                 // 循环取任务并计算（完全串行，无内部并行）
-                let kernel_expected_len =
-                    crate::funnel_mask::current_raw_full_len().unwrap_or(expected_result_length);
-                let keep_cols = crate::funnel_mask::current_keep_cols();
+                let kernel_expected_len = expected_result_length;
                 while let Ok((date, code)) = task_rx.recv() {
                     if direct_write && cancelled.load(Ordering::Relaxed) {
                         break;
@@ -1153,11 +1087,6 @@ pub fn run_factor_pipeline(
                             kernel_expected_len,
                         )
                     };
-                    let vals = match keep_cols.as_deref() {
-                        Some(cols) => crate::funnel_mask::project_row_f32(&vals, cols),
-                        None => vals,
-                    };
-
                     let result = TaskResult {
                         date,
                         code,
@@ -1912,15 +1841,6 @@ fn run_single_worker_manager(
         // Level2 数据目录透传：worker 子进程按同一目录读取原始数据。
         if let Some(root) = crate::data_paths::override_level2() {
             cmd.env(crate::data_paths::ENV_LEVEL2_ROOT, root);
-        }
-        if let Some(mods) = crate::funnel_mask::override_active_modules_env() {
-            cmd.env(crate::funnel_mask::ENV_ACTIVE_MODULES, mods);
-        }
-        if let Some(cols_f) = crate::funnel_mask::override_keep_cols_file() {
-            cmd.env(crate::funnel_mask::ENV_KEEP_COLS_FILE, cols_f);
-        }
-        if let Some(raw_n) = crate::funnel_mask::override_raw_full_len() {
-            cmd.env(crate::funnel_mask::ENV_RAW_FULL_LEN, raw_n.to_string());
         }
         if let Some(idx) = core_affinity_idx {
             cmd.env("RUST_PYFUNC_CORE_AFFINITY_IDX", idx.to_string());
@@ -4139,8 +4059,7 @@ pub fn run_factor_pipeline_regime(
     pipeline, tasks, n_jobs, expected_result_length, trading_days,
     params=None, n_workers=None, update_mode=None, bind_cores=true,
     store_dir=None, store_factor_names=None, force_clear=None, data_root=None,
-    vars_root=None, incremental_projection=None, direct_write=None, write_buffer_gb=32.0,
-    active_modules=None, keep_col_indices=None, full_result_length=None
+    vars_root=None, incremental_projection=None, direct_write=None, write_buffer_gb=32.0
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn run_factor_pipeline_cross_section(
@@ -4161,27 +4080,9 @@ pub fn run_factor_pipeline_cross_section(
     incremental_projection: Option<bool>,
     direct_write: Option<bool>,
     write_buffer_gb: f64,
-    active_modules: Option<Vec<String>>,
-    keep_col_indices: Option<Vec<usize>>,
-    full_result_length: Option<usize>,
 ) -> PyResult<PyObject> {
     let py = unsafe { Python::assume_gil_acquired() };
-
-    let (eff_mods, eff_keep_cols, eff_full_len) = resolve_funnel_args(
-        py,
-        params.as_ref(),
-        active_modules,
-        keep_col_indices,
-        full_result_length,
-        expected_result_length,
-    )?;
-    let _funnel_guard = crate::funnel_mask::set_funnel_filter(
-        eff_mods.as_deref(),
-        eff_keep_cols.as_deref(),
-        eff_full_len,
-    )
-    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-    let raw_check_len = crate::funnel_mask::override_raw_full_len().unwrap_or(expected_result_length);
+    let raw_check_len = expected_result_length;
 
     // Level2 数据目录覆盖：进程内生效到本函数结束；worker 子进程通过环境变量透传。
     let _data_root_guard = crate::data_paths::set_level2_root(data_root.as_deref());
@@ -4779,15 +4680,6 @@ fn run_single_cross_section_worker(
         // 行业 / 日频变量目录透传（pipeline 参数 vars_root）
         if let Some(root) = crate::data_paths::override_vars() {
             cmd.env(crate::data_paths::ENV_VARS_DIR, root);
-        }
-        if let Some(mods) = crate::funnel_mask::override_active_modules_env() {
-            cmd.env(crate::funnel_mask::ENV_ACTIVE_MODULES, mods);
-        }
-        if let Some(cols_f) = crate::funnel_mask::override_keep_cols_file() {
-            cmd.env(crate::funnel_mask::ENV_KEEP_COLS_FILE, cols_f);
-        }
-        if let Some(raw_n) = crate::funnel_mask::override_raw_full_len() {
-            cmd.env(crate::funnel_mask::ENV_RAW_FULL_LEN, raw_n.to_string());
         }
         if let Some(idx) = core_affinity_idx {
             cmd.env("RUST_PYFUNC_CORE_AFFINITY_IDX", idx.to_string());

@@ -7,7 +7,6 @@ pub mod backup_writer;
 pub mod shm_ipc;
 pub mod column_correlation;
 pub mod data_paths;
-pub mod funnel_mask;
 pub mod difference_matrix;
 pub mod effective_memory_length;
 pub mod entropy_analysis;
