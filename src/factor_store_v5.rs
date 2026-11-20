@@ -3559,18 +3559,44 @@ impl FactorStoreReader {
         let is_contiguous = col_idx_batch
             .windows(2)
             .all(|w| w[1] == w[0].saturating_add(1));
-        if self.groups.len() > 1 || !is_contiguous {
+        let has_projected_non_direct = self.groups.len() == 1
+            && self.groups[0]
+                .stores
+                .iter()
+                .any(|s| s.is_projected() && !s.direct_segments);
+        if self.groups.len() > 1 || !is_contiguous || has_projected_non_direct {
             let scatter_maps = self.precompute_scatter_maps(template_dates, template_stocks);
-            let mut outputs = Vec::with_capacity(n_factors);
-            for &col_idx in col_idx_batch {
-                outputs.push(self.read_factor_to_matrix_fast(
-                    col_idx,
-                    template_dates,
-                    template_stocks,
-                    &scatter_maps,
-                )?);
+            if n_factors <= 2 {
+                let mut outputs = Vec::with_capacity(n_factors);
+                for &col_idx in col_idx_batch {
+                    outputs.push(self.read_factor_to_matrix_fast(
+                        col_idx,
+                        template_dates,
+                        template_stocks,
+                        &scatter_maps,
+                    )?);
+                }
+                return Ok(outputs);
             }
-            return Ok(outputs);
+            let n_workers = n_factors.min(32);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(n_workers)
+                .build()
+                .map_err(|e| format!("建批量读盘线程池失败: {e}"))?;
+            let outputs: Result<Vec<ndarray::Array2<f32>>, String> = pool.install(|| {
+                col_idx_batch
+                    .par_iter()
+                    .map(|&col_idx| {
+                        self.read_factor_to_matrix_fast(
+                            col_idx,
+                            template_dates,
+                            template_stocks,
+                            &scatter_maps,
+                        )
+                    })
+                    .collect()
+            });
+            return outputs;
         }
 
         let stores = &self.groups[0].stores;

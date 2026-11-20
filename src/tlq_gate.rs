@@ -1326,7 +1326,7 @@ pub fn tlq_gate_base_resid_batch<'py>(
         owned_factors.push(mat);
     }
 
-    let threads = n_threads.clamp(1, 64).min(owned_factors.len().max(1));
+    let threads = n_threads.clamp(1, 400).min(owned_factors.len().max(1));
     let results = py
         .allow_threads(move || -> Result<Vec<(f64, f64, Array2<f64>)>, String> {
             let pool = rayon::ThreadPoolBuilder::new()
