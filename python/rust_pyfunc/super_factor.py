@@ -1018,6 +1018,8 @@ def assemble_track_with_optional_prelocked(
     track_name: str,
     k_target: int,
     prelocked_squads: list[list[tuple[int, int, float]]] | None = None,
+    relaxed_fill: bool = False,
+    progress_cb=None,
 ) -> list[tuple[str, list[tuple[int, int, float]]]]:
     """逐团生长锁定（Construct-and-Lock）单轨超因子组装核，支持预先占位的尖刀团正交避让。"""
     m_total = scan["m_total"]
@@ -1282,15 +1284,24 @@ def assemble_track_with_optional_prelocked(
 
         return best_choice
 
-    seed_pass_specs = (
-        (0.32, 0.50, 1),
-        (0.35, 0.54, MAX_RAW_REUSE_TRACK),
-    )
-    pass_cursors = [0, 0]
+    if relaxed_fill:
+        seed_pass_specs = (
+            (0.32, 0.50, 1, 0.17),
+            (0.35, 0.54, MAX_RAW_REUSE_TRACK, 0.17),
+            (0.40, 0.56, 2, 0.22),
+            (0.46, 0.58, 3, 0.28),
+            (0.55, 0.595, 3, 0.35),
+        )
+    else:
+        seed_pass_specs = (
+            (0.32, 0.50, 1, 0.17),
+            (0.35, 0.54, MAX_RAW_REUSE_TRACK, 0.17),
+        )
+    pass_cursors = [0] * len(seed_pass_specs)
 
     for g in range(n_init, total_cap):
         seed_picked = None
-        for p_idx, (seed_cs_cap, seed_ic_cap, raw_cap_seed) in enumerate(seed_pass_specs):
+        for p_idx, (seed_cs_cap, seed_ic_cap, raw_cap_seed, seed_mean_cs_cap) in enumerate(seed_pass_specs):
             oi = pass_cursors[p_idx]
             while oi < len(order) and seed_picked is None:
                 b_end = min(len(order), oi + 256)
@@ -1322,7 +1333,7 @@ def assemble_track_with_optional_prelocked(
                     cs_mat_s = np.abs(ufps_surv @ locked_fps[:g].T)
                     cs_ok = np.max(cs_mat_s, axis=1) <= seed_cs_cap
                     if g >= 5:
-                        cs_ok &= np.mean(cs_mat_s, axis=1) <= 0.17
+                        cs_ok &= np.mean(cs_mat_s, axis=1) <= seed_mean_cs_cap
                 else:
                     cs_ok = np.ones(len(surv_ois), dtype=bool)
 
@@ -1410,6 +1421,10 @@ def assemble_track_with_optional_prelocked(
         locked_proxy_ics[g] = sq_ic_clean
         locked_proxy_uics[g] = _to_unit_ic_1d(sq_ic_clean)
         locked_verif_ics[g] = cur_vic
+        if progress_cb is not None:
+            done_n = g - n_init + 1
+            if done_n == k_target or done_n % 10 == 0 or done_n == 1:
+                progress_cb(track_name, done_n, k_target)
 
     new_squads = locked_squads[n_init:]
     return [(track_name, sq) for sq in new_squads]
@@ -1421,6 +1436,7 @@ def eval_cand_pool_exact_mu_ir_corrs(
     ctx: dict,
     cand_squads: list[list[tuple[int, int, float]]],
     gap: int = 5,
+    chunk_size: int = 256,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """精确评估候选超因子池在全历史上的 `10-Barra` IC / RankICIR、截面残差相关矩阵与 `10-Barra`/`ColdV2` 双口径日频 IC 相关矩阵。"""
     t_len = ctx["t_len"]
@@ -1430,6 +1446,131 @@ def eval_cand_pool_exact_mu_ir_corrs(
         z0 = np.zeros((0, 0), dtype=np.float64)
         return np.zeros(0), np.zeros(0), z0, z0, z0
     ir_sqrt = float(np.sqrt(50.0 if gap == 5 else 250.0))
+
+    eff_indices = ctx["eff_indices"]
+    d_bt = len(eff_indices)
+    ret_g = ctx["ret_gap5"] if gap == 5 else ctx["ret_gap1"]
+    rsum_g = ctx["ret_sum_gap5"] if gap == 5 else ctx["ret_sum_gap1"]
+    all_t_idx = np.arange(t_len, dtype=np.int32)
+
+    if n_k > chunk_size:
+        cs_days = np.linspace(30, t_len - 1, min(60, max(10, t_len - 30)), dtype=np.int32)
+        n_cs_d = len(cs_days)
+        cs_buf = np.zeros((n_cs_d, n_k, n_stocks), dtype=np.float32)
+        ic10_no = np.full((n_k, d_bt), np.nan, dtype=np.float32)
+        ic10_dy = np.full((n_k, d_bt), np.nan, dtype=np.float32)
+        icc2_dy = np.full((n_k, d_bt), np.nan, dtype=np.float32)
+
+        for c0 in range(0, n_k, chunk_size):
+            c1 = min(n_k, c0 + chunk_size)
+            sub_sq = cand_squads[c0:c1]
+            sub_n = c1 - c0
+            u_keys: list[tuple[int, int]] = []
+            k2i: dict[tuple[int, int], int] = {}
+            for sq in sub_sq:
+                for m, sgn, _ in sq:
+                    k = (m, sgn)
+                    if k not in k2i:
+                        k2i[k] = len(u_keys)
+                        u_keys.append(k)
+            l_u = len(u_keys)
+            sp = np.empty((l_u, 4), dtype=np.int32)
+            for ui, (m, sgn) in enumerate(u_keys):
+                rem = m % 50
+                sp[ui, 0] = m // 50
+                sp[ui, 1] = rem // 25
+                sp[ui, 2] = rem % 25
+                sp[ui, 3] = sgn
+            u_u = scan["u16_bank"].materialize_specs(sp, all_t_idx, ctx["win_len_turn"])
+            offs = np.zeros(sub_n + 1, dtype=np.int32)
+            ui_l, w_l = [], []
+            for gi, sq in enumerate(sub_sq):
+                offs[gi] = len(ui_l)
+                for m, sgn, w in sq:
+                    ui_l.append(k2i[(m, sgn)])
+                    w_l.append(float(w))
+            offs[sub_n] = len(ui_l)
+            raw_c = np.empty((sub_n + 1, t_len, n_stocks), dtype=np.float32)
+            lib.sf_combine_squads_from_uniq(
+                ptr_f32(u_u), l_u, t_len, n_stocks,
+                ptr_i32(offs), ptr_i32(np.asarray(ui_l, dtype=np.int32)),
+                ptr_f32(np.asarray(w_l, dtype=np.float32)), sub_n,
+                ptr_f32(raw_c),
+            )
+            del u_u
+
+            for is_c2, style_q, n_st in (
+                (False, ctx["style_q_10_full"], ctx["n_b10"]),
+                (True, ctx["style_q_c2_full"], ctx["n_c2"]),
+            ):
+                neu_c = np.empty((sub_n, t_len, n_stocks), dtype=np.float32)
+                lib.sf_neutralize_block(
+                    ptr_f32(raw_c[:sub_n]), sub_n, t_len, n_stocks,
+                    ptr_u8(ctx["tradable"]), ptr_f32(style_q), n_st,
+                    ptr_f32(neu_c),
+                )
+                if not is_c2:
+                    for di_pos, d_row in enumerate(cs_days):
+                        cs_buf[di_pos, c0:c1, :] = neu_c[:, int(d_row), :]
+                top_r = np.empty((sub_n, d_bt), dtype=np.float64)
+                bot_r = np.empty((sub_n, d_bt), dtype=np.float64)
+                mkt_r = np.empty((sub_n, d_bt), dtype=np.float64)
+                rat_r = np.empty((sub_n, d_bt), dtype=np.float64)
+                ic_no_c = np.empty((sub_n, d_bt), dtype=np.float32)
+                ic_dy_c = np.empty((sub_n, d_bt), dtype=np.float32)
+                lib.sf_eval_tail_v4_exact_backtest(
+                    ptr_f32(neu_c), sub_n, t_len, n_stocks,
+                    ptr_f32(ret_g), ptr_f32(rsum_g), ptr_f32(ctx["restrict"]),
+                    ptr_i32(eff_indices), d_bt, gap, 10,
+                    ptr_f64(top_r), ptr_f64(bot_r), ptr_f64(mkt_r), ptr_f64(rat_r),
+                    ptr_f32(ic_no_c), ptr_f32(ic_dy_c),
+                )
+                if not is_c2:
+                    ic10_no[c0:c1] = ic_no_c
+                    ic10_dy[c0:c1] = ic_dy_c
+                else:
+                    icc2_dy[c0:c1] = ic_dy_c
+                del neu_c, top_r, bot_r, mkt_r, rat_r, ic_no_c, ic_dy_c
+            del raw_c
+
+        corr_acc = np.zeros((n_k, n_k), dtype=np.float64)
+        n_vd = 0
+        for di_pos, d_row in enumerate(cs_days):
+            tr_ok = ctx["tradable"][int(d_row)] != 0
+            if int(tr_ok.sum()) < 300:
+                continue
+            mat = cs_buf[di_pos][:, tr_ok].astype(np.float64)
+            fin = np.isfinite(mat)
+            cnt_r = fin.sum(axis=1)
+            row_ok = cnt_r >= 200
+            if int(row_ok.sum()) < max(1, n_k // 2):
+                continue
+            mu_r = np.where(row_ok, np.sum(np.where(fin, mat, 0.0), axis=1) / np.maximum(cnt_r, 1), 0.0)
+            cen = np.where(fin, mat - mu_r[:, None], 0.0)
+            nrm = np.linalg.norm(cen, axis=1)
+            vn = nrm > 1e-9
+            unit = np.zeros_like(cen)
+            unit[vn] = cen[vn] / nrm[vn, None]
+            c_day = unit @ unit.T
+            np.fill_diagonal(c_day, 1.0)
+            corr_acc += c_day
+            n_vd += 1
+        del cs_buf
+        cs10 = (corr_acc / n_vd) if n_vd > 0 else np.eye(n_k, dtype=np.float64)
+        ic10_cmat, _ = pairwise_ic_corr_matrix_strict(ic10_dy)
+        icc2_cmat, _ = pairwise_ic_corr_matrix_strict(icc2_dy)
+        abs_ic10 = np.abs(ic10_cmat)
+        abs_icc2 = np.abs(icc2_cmat)
+        mu_arr = np.full(n_k, -1e9, dtype=np.float64)
+        ir_arr = np.full(n_k, -1e9, dtype=np.float64)
+        for i in range(n_k):
+            fin = ic10_no[i][np.isfinite(ic10_no[i])].astype(np.float64)
+            if len(fin) >= 20:
+                mu = float(np.mean(fin))
+                sd = max(float(np.std(fin, ddof=0)), 1e-6)
+                mu_arr[i] = mu
+                ir_arr[i] = float((mu / sd) * ir_sqrt)
+        return mu_arr, ir_arr, np.abs(cs10), abs_ic10, abs_icc2
 
     uniq_keys: list[tuple[int, int]] = []
     key_to_idx: dict[tuple[int, int], int] = {}
@@ -1449,7 +1590,6 @@ def eval_cand_pool_exact_mu_ir_corrs(
         specs[ui, 2] = rem % 25
         specs[ui, 3] = sgn
 
-    all_t_idx = np.arange(t_len, dtype=np.int32)
     u_uniq = scan["u16_bank"].materialize_specs(specs, all_t_idx, ctx["win_len_turn"])
 
     sq_offsets = np.zeros(n_k + 1, dtype=np.int32)
@@ -1523,6 +1663,9 @@ def arbitrate_final_45_pure(
     abs_cs_mat: np.ndarray,
     abs_ic10_mat: np.ndarray,
     abs_icc2_guard: np.ndarray | None = None,
+    k_final: int = K_FINAL_SQUADS,
+    max_track_quota: int | None = None,
+    relaxed_fill: bool = False,
 ) -> tuple[list[tuple[str, list[tuple[int, int, float]]]], dict[str, int]]:
     order_idx = np.argsort(-exact_scores)
     selected: list[tuple[str, list[tuple[int, int, float]]]] = []
@@ -1532,14 +1675,23 @@ def arbitrate_final_45_pure(
     used_idx: set[int] = set()
     seen_sigs: set[frozenset[tuple[int, int]]] = set()
 
-    pass_specs = (
-        (0.35, 0.17, 0.550, MAX_TRACK_QUOTA),
-        (INTER_MAX_CORR, INTER_MEAN_CORR, 0.575, 30),
-        (0.38, 0.19, INTER_IC_CORR_HARD, 45),
-    )
-    for cs_cap, mean_cs_cap, ic_cap, quota_cap in pass_specs:
+    q_strict = max_track_quota if max_track_quota is not None else max(1, int(round(k_final * 0.60)))
+    q_mid = min(k_final, max(q_strict, int(round(k_final * 0.67))))
+    pass_specs: list[tuple[float, float, float, float, int, int]] = [
+        (0.35, 0.17, 0.550, INTER_IC_CORR_HARD, q_strict, MAX_RAW_REUSE_FINAL),
+        (INTER_MAX_CORR, INTER_MEAN_CORR, 0.575, INTER_IC_CORR_HARD, q_mid, MAX_RAW_REUSE_FINAL),
+        (0.38, 0.19, INTER_IC_CORR_HARD, INTER_IC_CORR_HARD, k_final, MAX_RAW_REUSE_FINAL),
+    ]
+    if relaxed_fill:
+        pass_specs.extend([
+            (0.44, 0.24, 0.595, 0.600, k_final, 4),
+            (0.52, 0.30, 0.620, 0.650, k_final, 5),
+            (0.70, 0.45, 0.720, 0.750, k_final, 8),
+            (1.01, 1.01, 1.010, 1.010, k_final, 99),
+        ])
+    for cs_cap, mean_cs_cap, ic_cap, c2_cap, quota_cap, raw_cap in pass_specs:
         for ci_np in order_idx:
-            if len(selected) >= K_FINAL_SQUADS:
+            if len(selected) >= k_final:
                 break
             ci = int(ci_np)
             sc_val = float(exact_scores[ci])
@@ -1550,7 +1702,7 @@ def arbitrate_final_45_pure(
             if sq_sig in seen_sigs:
                 continue
             sq_raws = [m_i // 50 for m_i, _, _ in sq]
-            if any(raw_counts.get(r, 0) + 1 > MAX_RAW_REUSE_FINAL for r in sq_raws):
+            if any(raw_counts.get(r, 0) + 1 > raw_cap for r in sq_raws):
                 continue
             if sel_indices:
                 cs_vec = abs_cs_mat[ci, sel_indices]
@@ -1560,7 +1712,7 @@ def arbitrate_final_45_pure(
                     continue
                 if float(np.max(abs_ic10_mat[ci, sel_indices])) > ic_cap:
                     continue
-                if abs_icc2_guard is not None and float(np.max(abs_icc2_guard[ci, sel_indices])) > INTER_IC_CORR_HARD:
+                if abs_icc2_guard is not None and float(np.max(abs_icc2_guard[ci, sel_indices])) > c2_cap:
                     continue
             sel_indices.append(ci)
             selected.append((trk, sq))
@@ -1569,7 +1721,7 @@ def arbitrate_final_45_pure(
             track_cnt[trk] += 1
             for r in sq_raws:
                 raw_counts[r] = raw_counts.get(r, 0) + 1
-        if len(selected) >= K_FINAL_SQUADS:
+        if len(selected) >= k_final:
             break
 
     return selected, track_cnt
@@ -1642,6 +1794,9 @@ def arbitrate_locked_spearheads_plus_core_icir(
     spearheads: list[tuple[str, list[tuple[int, int, float]]]],
     core_cands: list[tuple[str, list[tuple[int, int, float]]]],
     gap: int = 5,
+    k_final: int = K_FINAL_SQUADS,
+    max_track_quota: int | None = None,
+    relaxed_fill: bool = False,
 ) -> tuple[list[tuple[str, list[tuple[int, int, float]]]], list[str]]:
     k_sp = len(spearheads)
     combined = list(spearheads) + deduplicate_tagged_cands(core_cands)
@@ -1674,14 +1829,23 @@ def arbitrate_locked_spearheads_plus_core_icir(
     core_scores = np.where(mu_all[core_indices] > 0.0, ir_all[core_indices], -1e9)
     order_core = core_indices[np.argsort(-core_scores)]
 
-    pass_specs = (
-        (0.35, 0.17, 0.550, MAX_TRACK_QUOTA),
-        (INTER_MAX_CORR, INTER_MEAN_CORR, 0.575, 30),
-        (0.38, 0.19, INTER_IC_CORR_HARD, 45),
-    )
-    for cs_cap, mean_cs_cap, ic_cap, quota_cap in pass_specs:
+    q_strict = max_track_quota if max_track_quota is not None else max(1, int(round(k_final * 0.60)))
+    q_mid = min(k_final, max(q_strict, int(round(k_final * 0.67))))
+    pass_specs: list[tuple[float, float, float, float, int, int]] = [
+        (0.35, 0.17, 0.550, INTER_IC_CORR_HARD, q_strict, MAX_RAW_REUSE_FINAL),
+        (INTER_MAX_CORR, INTER_MEAN_CORR, 0.575, INTER_IC_CORR_HARD, q_mid, MAX_RAW_REUSE_FINAL),
+        (0.38, 0.19, INTER_IC_CORR_HARD, INTER_IC_CORR_HARD, k_final, MAX_RAW_REUSE_FINAL),
+    ]
+    if relaxed_fill:
+        pass_specs.extend([
+            (0.44, 0.24, 0.595, 0.600, k_final, 4),
+            (0.52, 0.30, 0.620, 0.650, k_final, 5),
+            (0.70, 0.45, 0.720, 0.750, k_final, 8),
+            (1.01, 1.01, 1.010, 1.010, k_final, 99),
+        ])
+    for cs_cap, mean_cs_cap, ic_cap, c2_cap, quota_cap, raw_cap in pass_specs:
         for ci_np in order_core:
-            if len(selected) >= K_FINAL_SQUADS:
+            if len(selected) >= k_final:
                 break
             ci = int(ci_np)
             if ci in used_idx or float(ir_all[ci]) <= 0.0 or float(mu_all[ci]) <= 0.0:
@@ -1693,7 +1857,7 @@ def arbitrate_locked_spearheads_plus_core_icir(
             if sq_sig in seen_sigs:
                 continue
             sq_raws = [m_i // 50 for m_i, _, _ in sq]
-            if any(raw_counts.get(r, 0) + 1 > MAX_RAW_REUSE_FINAL for r in sq_raws):
+            if any(raw_counts.get(r, 0) + 1 > raw_cap for r in sq_raws):
                 continue
             if sel_indices:
                 cs_vec = abs_cs[ci, sel_indices]
@@ -1703,7 +1867,7 @@ def arbitrate_locked_spearheads_plus_core_icir(
                     continue
                 if float(np.max(abs_ic10[ci, sel_indices])) > ic_cap:
                     continue
-                if float(np.max(abs_icc2[ci, sel_indices])) > INTER_IC_CORR_HARD:
+                if float(np.max(abs_icc2[ci, sel_indices])) > c2_cap:
                     continue
             sel_indices.append(ci)
             selected.append((trk, sq))
@@ -1713,7 +1877,7 @@ def arbitrate_locked_spearheads_plus_core_icir(
             track_cnt[trk] += 1
             for r in sq_raws:
                 raw_counts[r] = raw_counts.get(r, 0) + 1
-        if len(selected) >= K_FINAL_SQUADS:
+        if len(selected) >= k_final:
             break
 
     return selected, roles
@@ -1992,6 +2156,13 @@ def _screen_single_horizon(
     mode: str,
     fast_spear_pool: bool = True,
     compute_captain_attribution: bool = True,
+    k_final: int = K_FINAL_SQUADS,
+    k_track_cands_core: int | None = None,
+    k_spear_max: int | None = None,
+    max_track_quota: int | None = None,
+    relaxed_fill: bool = False,
+    skip_final_eval: bool = False,
+    progress_cb=None,
 ) -> tuple[dict, list[dict]]:
     """对单个预测周期 (`gap=5` 或 `gap=1`) 运行定稿超因子筛选与组装。"""
     if gap == 5:
@@ -2009,44 +2180,66 @@ def _screen_single_horizon(
 
     ir_sqrt = float(np.sqrt(50.0 if gap == 5 else 250.0))
     mode_norm = mode.strip().lower()
+    scale_r = float(k_final) / float(K_FINAL_SQUADS)
+    eff_k_core = (
+        int(k_track_cands_core)
+        if k_track_cands_core is not None
+        else (K_TRACK_CANDS_CORE if k_final == K_FINAL_SQUADS else max(K_TRACK_CANDS_CORE, int(round(k_final * 0.65))))
+    )
+    eff_k_spear = (
+        int(k_spear_max)
+        if k_spear_max is not None
+        else (8 if k_final == K_FINAL_SQUADS else max(8, min(100, int(round(8 * scale_r)))))
+    )
+    eff_quota = max_track_quota if max_track_quota is not None else max(1, int(round(k_final * 0.60)))
 
     try:
         if mode_norm in ("pure_icir", "pure_ic", "balanced"):
             obj_mode = {"pure_icir": 0, "pure_ic": 1, "balanced": 2}[mode_norm]
             view = build_fullhist_objective_view(scan, gap, objective_mode=obj_mode)
             cands_fix = assemble_track_with_optional_prelocked(
-                lib, scan, ctx, view, face_cache, ev_mat, q14_mat, ret_ord, n_ev, "FixedCal", K_TRACK_CANDS_CORE
+                lib, scan, ctx, view, face_cache, ev_mat, q14_mat, ret_ord, n_ev, "FixedCal", eff_k_core,
+                relaxed_fill=relaxed_fill, progress_cb=progress_cb,
             )
             cands_trn = assemble_track_with_optional_prelocked(
-                lib, scan, ctx, view, face_cache, ev_mat, q14_mat, ret_ord, n_ev, "TurnEq", K_TRACK_CANDS_CORE
+                lib, scan, ctx, view, face_cache, ev_mat, q14_mat, ret_ord, n_ev, "TurnEq", eff_k_core,
+                relaxed_fill=relaxed_fill, progress_cb=progress_cb,
             )
             all_cands = cands_fix + cands_trn
             mu_c, ir_c, cs_c, ic10_c, icc2_c = eval_cand_pool_exact_mu_ir_corrs(
                 lib, scan, ctx, [sq for _, sq in all_cands], gap=gap
             )
             sc_c = np.array([_eval_obj_scalar(float(mu_c[i]), float(ir_c[i]), obj_mode) for i in range(len(all_cands))])
-            selected, _ = arbitrate_final_45_pure(all_cands, sc_c, cs_c, ic10_c, icc2_c)
+            selected, _ = arbitrate_final_45_pure(
+                all_cands, sc_c, cs_c, ic10_c, icc2_c,
+                k_final=k_final, max_track_quota=eff_quota, relaxed_fill=relaxed_fill,
+            )
             role_tag = {"pure_icir": "Core_PureICIR", "pure_ic": "Spearhead_HighIC", "balanced": "Balanced_Squad"}[mode_norm]
             roles = [role_tag] * len(selected)
-            extra_meta: dict = {"mode": mode_norm}
+            extra_meta: dict = {"mode": mode_norm, "k_final": k_final}
         elif mode_norm in ("hybrid_adapt_icir", "hybrid_top5_icir"):
             v_icir = build_fullhist_objective_view(scan, gap, objective_mode=0)
             v_ic = build_fullhist_objective_view(scan, gap, objective_mode=1)
             v_bal = build_fullhist_objective_view(scan, gap, objective_mode=2)
 
-            k_core_pool = K_TRACK_CANDS_CORE if fast_spear_pool else 58
+            k_core_pool = eff_k_core if fast_spear_pool else max(eff_k_core, 58)
             cands_icir_fix = assemble_track_with_optional_prelocked(
-                lib, scan, ctx, v_icir, face_cache, ev_mat, q14_mat, ret_ord, n_ev, "FixedCal", k_core_pool
+                lib, scan, ctx, v_icir, face_cache, ev_mat, q14_mat, ret_ord, n_ev, "FixedCal", k_core_pool,
+                relaxed_fill=relaxed_fill, progress_cb=progress_cb,
             )
             cands_icir_trn = assemble_track_with_optional_prelocked(
-                lib, scan, ctx, v_icir, face_cache, ev_mat, q14_mat, ret_ord, n_ev, "TurnEq", k_core_pool
+                lib, scan, ctx, v_icir, face_cache, ev_mat, q14_mat, ret_ord, n_ev, "TurnEq", k_core_pool,
+                relaxed_fill=relaxed_fill, progress_cb=progress_cb,
             )
             cands_icir_all = cands_icir_fix + cands_icir_trn
             mu_icir_all, ir_icir_all, cs_icir, ic10_icir, icc2_icir = eval_cand_pool_exact_mu_ir_corrs(
                 lib, scan, ctx, [sq for _, sq in cands_icir_all], gap=gap
             )
             sc_icir = np.where(mu_icir_all > 0.0, ir_icir_all, -1e9)
-            sel_icir, _ = arbitrate_final_45_pure(cands_icir_all, sc_icir, cs_icir, ic10_icir, icc2_icir)
+            sel_icir, _ = arbitrate_final_45_pure(
+                cands_icir_all, sc_icir, cs_icir, ic10_icir, icc2_icir,
+                k_final=k_final, max_track_quota=eff_quota, relaxed_fill=relaxed_fill,
+            )
 
             mu_icir45, ir_icir45, _, _, _ = eval_cand_pool_exact_mu_ir_corrs(
                 lib, scan, ctx, [sq for _, sq in sel_icir], gap=gap
@@ -2057,19 +2250,23 @@ def _screen_single_horizon(
             ir_floor_spear = float(max(5.0, min(6.2, 0.70 * med_ir_icir45)))
             ic_thresh_adapt = float(max(ic_floor_adapt, 1.15 * p80_ic_icir45))
 
-            k_bal_p = 18 if fast_spear_pool else K_TRACK_CANDS_BAL
-            k_pic_p = 18 if fast_spear_pool else K_TRACK_CANDS_PURE_IC
+            k_bal_p = (18 if k_final == K_FINAL_SQUADS else max(18, min(90, int(round(18 * scale_r))))) if fast_spear_pool else K_TRACK_CANDS_BAL
+            k_pic_p = (18 if k_final == K_FINAL_SQUADS else max(18, min(90, int(round(18 * scale_r))))) if fast_spear_pool else K_TRACK_CANDS_PURE_IC
             cands_bal_fix = assemble_track_with_optional_prelocked(
-                lib, scan, ctx, v_bal, face_cache, ev_mat, q14_mat, ret_ord, n_ev, "FixedCal", k_bal_p
+                lib, scan, ctx, v_bal, face_cache, ev_mat, q14_mat, ret_ord, n_ev, "FixedCal", k_bal_p,
+                relaxed_fill=relaxed_fill, progress_cb=progress_cb,
             )
             cands_bal_trn = assemble_track_with_optional_prelocked(
-                lib, scan, ctx, v_bal, face_cache, ev_mat, q14_mat, ret_ord, n_ev, "TurnEq", k_bal_p
+                lib, scan, ctx, v_bal, face_cache, ev_mat, q14_mat, ret_ord, n_ev, "TurnEq", k_bal_p,
+                relaxed_fill=relaxed_fill, progress_cb=progress_cb,
             )
             cands_pic_fix = assemble_track_with_optional_prelocked(
-                lib, scan, ctx, v_ic, face_cache, ev_mat, q14_mat, ret_ord, n_ev, "FixedCal", k_pic_p
+                lib, scan, ctx, v_ic, face_cache, ev_mat, q14_mat, ret_ord, n_ev, "FixedCal", k_pic_p,
+                relaxed_fill=relaxed_fill, progress_cb=progress_cb,
             )
             cands_pic_trn = assemble_track_with_optional_prelocked(
-                lib, scan, ctx, v_ic, face_cache, ev_mat, q14_mat, ret_ord, n_ev, "TurnEq", k_pic_p
+                lib, scan, ctx, v_ic, face_cache, ev_mat, q14_mat, ret_ord, n_ev, "TurnEq", k_pic_p,
+                relaxed_fill=relaxed_fill, progress_cb=progress_cb,
             )
             spear_pool = deduplicate_tagged_cands(cands_bal_fix + cands_bal_trn + cands_pic_fix + cands_pic_trn)
             mu_sp, ir_sp, cs_sp, ic10_sp, icc2_sp = eval_cand_pool_exact_mu_ir_corrs(
@@ -2084,7 +2281,7 @@ def _screen_single_horizon(
             else:
                 spears = select_spearheads_exact(
                     spear_pool, mu_sp, ir_sp, cs_sp, ic10_sp, icc2_sp,
-                    k_max=8, mu_min=ic_thresh_adapt, ir_min=ir_floor_spear,
+                    k_max=eff_k_spear, mu_min=ic_thresh_adapt, ir_min=ir_floor_spear,
                 )
 
             if len(spears) == 0:
@@ -2092,21 +2289,25 @@ def _screen_single_horizon(
             else:
                 pre_fix = [sq for trk, sq in spears if trk == "FixedCal"]
                 pre_trn = [sq for trk, sq in spears if trk == "TurnEq"]
-                k_topup = 28 if fast_spear_pool else K_TRACK_CANDS_BAL
+                k_topup = (28 if k_final == K_FINAL_SQUADS else max(28, min(140, int(round(28 * scale_r))))) if fast_spear_pool else K_TRACK_CANDS_BAL
                 core_fix = assemble_track_with_optional_prelocked(
                     lib, scan, ctx, v_icir, face_cache, ev_mat, q14_mat, ret_ord,
                     n_ev, "FixedCal", k_topup, prelocked_squads=pre_fix,
+                    relaxed_fill=relaxed_fill, progress_cb=progress_cb,
                 )
                 core_trn = assemble_track_with_optional_prelocked(
                     lib, scan, ctx, v_icir, face_cache, ev_mat, q14_mat, ret_ord,
                     n_ev, "TurnEq", k_topup, prelocked_squads=pre_trn,
+                    relaxed_fill=relaxed_fill, progress_cb=progress_cb,
                 )
                 selected, roles = arbitrate_locked_spearheads_plus_core_icir(
-                    lib, scan, ctx, spears, core_fix + core_trn + cands_icir_all, gap=gap
+                    lib, scan, ctx, spears, core_fix + core_trn + cands_icir_all, gap=gap,
+                    k_final=k_final, max_track_quota=eff_quota, relaxed_fill=relaxed_fill,
                 )
 
             extra_meta = {
                 "mode": mode_norm,
+                "k_final": k_final,
                 "ir_floor_spear": round(ir_floor_spear, 3),
                 "ic_thresh_adapt": round(ic_thresh_adapt, 5),
                 "p80_ic_pure_icir45": round(p80_ic_icir45, 5),
@@ -2120,6 +2321,38 @@ def _screen_single_horizon(
     finally:
         del face_cache
         _trim_malloc()
+
+    if skip_final_eval:
+        mu_f, ir_f, _, _, _ = eval_cand_pool_exact_mu_ir_corrs(
+            lib, scan, ctx, [sq for _, sq in selected], gap=gap
+        )
+        recipes = []
+        for si, (trk, sq) in enumerate(selected):
+            m_recs = [decode_col_id(m, scan["raw_names"], sgn, w) for m, sgn, w in sq]
+            formula_str = " + ".join(
+                f"{'+' if mb['sign'] > 0 else '-'}{mb['weight']:.1f}*{mb['derived_name']}" for mb in m_recs
+            )
+            recipes.append({
+                "squad_idx": si + 1,
+                "role": roles[si] if si < len(roles) else "Core_PureICIR",
+                "track": trk,
+                "size": len(sq),
+                "captain_name": m_recs[0]["derived_name"],
+                "formula": formula_str,
+                "neu10_ic": float(mu_f[si]),
+                "neu10_icir": float(ir_f[si]),
+                "members": m_recs,
+            })
+        summary = {
+            "gap": gap,
+            "n_squads": len(selected),
+            "n_spearheads": sum(1 for r in recipes if r.get("role") == "Spearhead_HighIC"),
+            "avg_squad_size": float(np.mean([len(sq) for _, sq in selected])) if selected else 0.0,
+            "single_mean_ic_10b": float(np.mean(mu_f)) if len(mu_f) else 0.0,
+            "single_mean_icir_10b": float(np.mean(ir_f)) if len(ir_f) else 0.0,
+            **extra_meta,
+        }
+        return summary, recipes
 
     summary, recipes = evaluate_super_squads_fullhist(
         lib,
@@ -2147,6 +2380,13 @@ def screen_super_factors_from_context(
     n_threads: int | None = None,
     compute_captain_attribution: bool = True,
     must_keep_mask: np.ndarray | None = None,
+    k_final: int = K_FINAL_SQUADS,
+    k_track_cands_core: int | None = None,
+    k_spear_max: int | None = None,
+    max_track_quota: int | None = None,
+    relaxed_fill: bool = False,
+    skip_final_eval: bool = False,
+    progress_cb=None,
 ) -> dict:
     """给定全市场上下文 `ctx` 与 `factor_store` 路径，全自动完成双缓冲扫描、超因子组团与全历史回测。"""
     t0 = time.perf_counter()
@@ -2180,6 +2420,13 @@ def screen_super_factors_from_context(
                 mode=mode,
                 fast_spear_pool=fast_spear_pool,
                 compute_captain_attribution=compute_captain_attribution if g == 5 else False,
+                k_final=k_final,
+                k_track_cands_core=k_track_cands_core,
+                k_spear_max=k_spear_max,
+                max_track_quota=max_track_quota,
+                relaxed_fill=relaxed_fill,
+                skip_final_eval=skip_final_eval,
+                progress_cb=progress_cb,
             )
             results_by_gap[f"gap{g}"] = {"summary": summ_g, "squads": recs_g}
         return {
