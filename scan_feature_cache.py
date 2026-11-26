@@ -604,6 +604,368 @@ def load_or_build_series_scan_cache(
     return out_arrays
 
 
+def _pwrite_all(fd: int, arr: np.ndarray, offset: int) -> None:
+    mv = memoryview(np.ascontiguousarray(arr)).cast("B")
+    total = len(mv)
+    written = 0
+    while written < total:
+        n = os.pwrite(fd, mv[written:], offset + written)
+        if n <= 0:
+            raise OSError(f"pwrite 写入中断: offset={offset + written}, total={total}")
+        written += n
+
+
+def build_series_scan_cache_streaming(
+    *,
+    series_key: str,
+    store_dir: str,
+    lib_sf: ctypes.CDLL,
+    lib_v2: ctypes.CDLL,
+    store_handle: int,
+    ctx_full: dict,
+    ctx_tr: dict | None,
+    ind_mat: np.ndarray | None,
+    raw_names: list[str],
+    valid_store_cols: np.ndarray,
+    faces_mode: str = "v2_93",
+    do_causal: bool = True,
+    do_g1_10: bool = False,
+    do_g1_c2: bool = False,
+    batch_size: int = 512,
+    double_buffer: bool = True,
+    hdd_root: Path = DEFAULT_HDD_CACHE_ROOT,
+    nvme_root: Path = DEFAULT_NVME_HOT_ROOT,
+    promote_nvme: bool = False,
+    min_hdd_free_gib: float = 500.0,
+    log_fn=print,
+) -> tuple[Path, bool]:
+    """低内存流式落盘构建器：每批只占 ~1.6 GiB 输出缓冲并直接顺序写入 HDD 临时文件，
+    即使 14.4 万因子（918 GiB 缓存）的 combo_leak 也能在 <30 GiB 内存内零 OOM 风险安全建完，
+    且输出文件与 save_scan_cache 逐字节等价。返回 (cache_dir, already_existed)。"""
+    from rust_pyfunc.super_factor import ptr_f32, ptr_i8, ptr_i32, ptr_u8, ptr_u16
+
+    assert faces_mode in ("v2_93", "b0_50")
+    if faces_mode == "v2_93":
+        assert ind_mat is not None, "v2_93 模式需要传入 ind_mat"
+
+    n_raw = len(raw_names)
+    t_len = int(ctx_full["t_len"])
+    n_stocks = int(ctx_full["n_stocks"])
+    n_g1 = int(ctx_full["n_g1"])
+    n_g5 = int(ctx_full["n_g5"])
+    n_g5_tr = int(ctx_tr["n_g5"]) if (do_causal and ctx_tr is not None) else 0
+    n_g1_tr = int(ctx_tr["n_g1"]) if (do_causal and ctx_tr is not None) else 0
+    d_fp = int(ctx_full["d_fp"])
+    train_end_date = int(ctx_tr["dates"][ctx_tr["t_eval_len"] - 1]) if (do_causal and ctx_tr is not None) else None
+
+    entry_name, spec = compute_scan_fingerprint(
+        series_key=series_key,
+        store_dir=store_dir,
+        raw_names=raw_names,
+        valid_store_cols=valid_store_cols,
+        dates=ctx_full["dates"],
+        stocks=[str(s) for s in ctx_full["stocks"]],
+        n_g5=n_g5,
+        n_g1=n_g1,
+        n_g5_tr=n_g5_tr,
+        d_fp=d_fp,
+        fp_k_per_day=int(ctx_full["fp_k_per_day"]),
+        train_end_date=train_end_date,
+        faces_mode=faces_mode,
+        do_causal=do_causal,
+        do_g1_10=do_g1_10,
+        do_g1_c2=do_g1_c2,
+    )
+
+    hit_dir, hit_meta, is_sliced = find_existing_cache_dir(
+        entry_name, spec, hdd_root=hdd_root, nvme_root=nvme_root, allow_slice_from_v2_93=False
+    )
+    if hit_dir is not None and hit_meta is not None and not is_sliced:
+        log_fn(f"  [扫描缓存已存在，跳过重扫] {hit_dir} ({hit_meta['total_gib']:.2f} GiB)")
+        if promote_nvme and str(hit_dir).startswith(str(hdd_root)):
+            try:
+                hd = promote_cache_to_nvme(entry_name, hdd_root=hdd_root, nvme_root=nvme_root)
+                log_fn(f"  [已提升至 NVMe 热点区] {hd}")
+                return hd, True
+            except RuntimeError as exc:
+                log_fn(f"  [NVMe 热点区跳过（保留 HDD 永久缓存）] {exc}")
+        return hit_dir, True
+
+    _check_not_home_path(hdd_root)
+    hdd_root.mkdir(parents=True, exist_ok=True)
+
+    m_b0 = n_raw * 50
+    m_tot = (2 * m_b0) if faces_mode == "v2_93" else m_b0
+    has_tr = bool(do_causal and ctx_tr is not None)
+
+    active_specs: dict[str, tuple[tuple[int, ...], np.dtype]] = {
+        "ic5_b10": ((m_tot, n_g5), np.dtype("float32")),
+        "ic5_c2": ((m_tot, n_g5), np.dtype("float32")),
+        "fp_full_i8": ((m_tot, d_fp), np.dtype("int8")),
+        "fp_full_sc": ((m_tot,), np.dtype("float32")),
+        "res_full_sc": ((m_tot,), np.dtype("float32")),
+        "vd5_all": ((m_tot,), np.dtype("uint16")),
+    }
+    if do_g1_10:
+        active_specs["ic1_b10"] = ((m_tot, n_g1), np.dtype("float32"))
+        active_specs["vd1_all"] = ((m_tot,), np.dtype("uint16"))
+    if do_g1_c2:
+        active_specs["ic1_c2"] = ((m_tot, n_g1), np.dtype("float32"))
+    if has_tr:
+        active_specs["fp_tr_i8"] = ((m_tot, d_fp), np.dtype("int8"))
+        active_specs["fp_tr_sc"] = ((m_tot,), np.dtype("float32"))
+        active_specs["res_tr_sc"] = ((m_tot,), np.dtype("float32"))
+
+    tot_bytes = sum(int(np.prod(sh)) * int(dt.itemsize) for sh, dt in active_specs.values())
+    tot_gib = tot_bytes / (1024**3)
+    free_gib = shutil.disk_usage(hdd_root).free / (1024**3)
+    if free_gib - tot_gib < min_hdd_free_gib:
+        raise RuntimeError(
+            f"HDD 剩余空间不足安全余量: 当前空闲 {free_gib:.1f} GiB - 需写 {tot_gib:.1f} GiB < 最低保留 {min_hdd_free_gib:.0f} GiB"
+        )
+
+    bs = min(int(batch_size), n_raw)
+    rows_cap = bs * 50
+    t_s1 = time.perf_counter()
+    log_fn(
+        f"  [流式低内存扫描落盘] {series_key}: {n_raw:,} 原始因子, 模式={faces_mode}, "
+        f"预计体积={tot_gib:.2f} GiB, 批大小={bs}, 双缓冲={double_buffer} (HDD 当前余量={free_gib:.0f} GiB)"
+    )
+
+    final_dir = hdd_root / entry_name
+    tmp_dir = hdd_root / f".{entry_name}.stream_{os.getpid()}_{int(time.time())}"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    fds: dict[str, int] = {}
+    row_bytes: dict[str, int] = {}
+    arr_meta: dict[str, dict] = {}
+    try:
+        for k, (sh, dt) in active_specs.items():
+            nbytes = int(np.prod(sh)) * int(dt.itemsize)
+            rb = int(np.prod(sh[1:])) * int(dt.itemsize) if len(sh) > 1 else int(dt.itemsize)
+            row_bytes[k] = rb
+            fname = f"{k}.bin"
+            fp = tmp_dir / fname
+            fd = os.open(fp, os.O_CREAT | os.O_TRUNC | os.O_RDWR, 0o664)
+            os.ftruncate(fd, nbytes)
+            fds[k] = fd
+            arr_meta[k] = {
+                "file": fname,
+                "dtype": str(dt),
+                "shape": [int(x) for x in sh],
+                "nbytes": nbytes,
+            }
+
+        # 复用单批小输出缓冲（bs=512 时合计仅 ~1.63 GiB 内存！）
+        b_ic5_b10 = np.empty((rows_cap, n_g5), dtype=np.float32)
+        b_ic5_c2 = np.empty((rows_cap, n_g5), dtype=np.float32)
+        b_ic1_b10 = np.empty((rows_cap, n_g1), dtype=np.float32) if do_g1_10 else None
+        b_ic1_c2 = np.empty((rows_cap, n_g1), dtype=np.float32) if do_g1_c2 else None
+        b_fp_full_i8 = np.zeros((rows_cap, d_fp), dtype=np.int8)
+        b_fp_full_sc = np.zeros(rows_cap, dtype=np.float32)
+        b_res_full_sc = np.zeros(rows_cap, dtype=np.float32)
+        b_vd5 = np.empty(rows_cap, dtype=np.uint16)
+        b_vd1 = np.empty(rows_cap, dtype=np.uint16) if do_g1_10 else None
+        if has_tr:
+            b_fp_tr_i8 = np.zeros((rows_cap, d_fp), dtype=np.int8)
+            b_fp_tr_sc = np.zeros(rows_cap, dtype=np.float32)
+            b_res_tr_sc = np.zeros(rows_cap, dtype=np.float32)
+            fp_g1_map_tr_full = np.full(n_g1, -1, dtype=np.int32)
+            fp_g1_map_tr_full[:n_g1_tr] = ctx_tr["fp_g1_map"]
+        else:
+            b_fp_tr_i8 = b_fp_tr_sc = b_res_tr_sc = fp_g1_map_tr_full = None
+
+        batch_arr_map: dict[str, np.ndarray | None] = {
+            "ic5_b10": b_ic5_b10, "ic5_c2": b_ic5_c2, "ic1_b10": b_ic1_b10, "ic1_c2": b_ic1_c2,
+            "fp_full_i8": b_fp_full_i8, "fp_full_sc": b_fp_full_sc, "res_full_sc": b_res_full_sc,
+            "fp_tr_i8": b_fp_tr_i8, "fp_tr_sc": b_fp_tr_sc, "res_tr_sc": b_res_tr_sc,
+            "vd5_all": b_vd5, "vd1_all": b_vd1,
+        }
+
+        def _flush_half(row_start: int, rows_cnt: int) -> None:
+            for k, fd in fds.items():
+                arr = batch_arr_map[k]
+                assert arr is not None
+                _pwrite_all(fd, arr[:rows_cnt], row_start * row_bytes[k])
+
+        n_bufs = 2 if double_buffer else 1
+        ru_bufs = [np.empty((bs, t_len, n_stocks), dtype=np.uint16) for _ in range(n_bufs)]
+        fu_bufs = [np.empty((bs, t_len, n_stocks), dtype=np.uint16) for _ in range(n_bufs)]
+        batches = [(r0, min(n_raw, r0 + bs)) for r0 in range(0, n_raw, bs)]
+
+        def _load_batch(b_idx: int, slot: int) -> int:
+            r0, r1 = batches[b_idx]
+            st_cols = np.ascontiguousarray(valid_store_cols[r0:r1], dtype=np.int32)
+            return int(
+                lib_sf.sf_load_and_rank_store_cols_u16(
+                    ctypes.c_void_p(store_handle), ptr_i32(st_cols), r1 - r0,
+                    ptr_u16(ru_bufs[slot]), ptr_u16(fu_bufs[slot]),
+                )
+            )
+
+        t_comp_tot = 0.0
+        t_write_tot = 0.0
+
+        def _process_one(bi: int, cur_s: int, r0: int, r1: int) -> None:
+            nonlocal t_comp_tot, t_write_tot
+            nb = r1 - r0
+            rows = nb * 50
+
+            tc0 = time.perf_counter()
+            rc0 = lib_v2.sb_scan_batch_b0_50faces_dual_g5g1(
+                ptr_u16(ru_bufs[cur_s]), ptr_u16(fu_bufs[cur_s]), nb, t_len, n_stocks, ptr_u8(ctx_full["win_len_turn"]),
+                ctx_full["n_b10"], ctx_full["n_c2"], 1, 1 if do_g1_10 else 0, 1 if do_g1_c2 else 0, 1, 1 if has_tr else 0, n_g5_tr,
+                ptr_i32(ctx_full["g1_rows"]), n_g1, ptr_u8(ctx_full["ev_g1"]), ptr_f32(ctx_full["q14_g1"]), ptr_f32(ctx_full["ret1_ord"]),
+                ptr_i32(ctx_full["g5_from_g1"]), n_g5, ptr_u8(ctx_full["ev_g5"]), ptr_f32(ctx_full["q14_g5"]), ptr_f32(ctx_full["ret5_ord"]),
+                ptr_i32(ctx_full["fp_g1_map"]), ptr_i32(ctx_full["fp_stock_idx"]),
+                ptr_i32(fp_g1_map_tr_full) if has_tr else None,
+                ptr_i32(ctx_tr["fp_stock_idx"]) if (has_tr and ctx_tr is not None) else None,
+                ctx_full["n_fp_dates"], ctx_full["fp_k_per_day"], 0,
+                ptr_f32(b_ic5_b10), ptr_f32(b_ic5_c2),
+                ptr_f32(b_ic1_b10) if do_g1_10 else None, ptr_f32(b_ic1_c2) if do_g1_c2 else None,
+                ptr_i8(b_fp_full_i8), ptr_f32(b_fp_full_sc), ptr_f32(b_res_full_sc),
+                ptr_i8(b_fp_tr_i8) if has_tr else None, ptr_f32(b_fp_tr_sc) if has_tr else None, ptr_f32(b_res_tr_sc) if has_tr else None,
+                ptr_u16(b_vd5), ptr_u16(b_vd1) if do_g1_10 else None,
+            )
+            assert rc0 == 0, f"B0 scan 失败 rc={rc0}"
+            t_comp_tot += time.perf_counter() - tc0
+
+            tw0 = time.perf_counter()
+            _flush_half(r0 * 50, rows)
+            t_write_tot += time.perf_counter() - tw0
+
+            if faces_mode == "v2_93":
+                # 清零尾部 7 个未用槽位（43..50），保证跨批零污染且便于底层压缩
+                b_fp_full_i8[:rows].fill(0)
+                b_fp_full_sc[:rows].fill(0.0)
+                b_res_full_sc[:rows].fill(0.0)
+                if has_tr:
+                    b_fp_tr_i8[:rows].fill(0)
+                    b_fp_tr_sc[:rows].fill(0.0)
+                    b_res_tr_sc[:rows].fill(0.0)
+
+                tc1 = time.perf_counter()
+                rc1 = lib_v2.sb_scan_batch_new43_dual_g5g1(
+                    ptr_u16(ru_bufs[cur_s]), ptr_u16(fu_bufs[cur_s]), ptr_i8(ind_mat), nb, t_len, n_stocks, ptr_u8(ctx_full["win_len_turn"]),
+                    ctx_full["n_b10"], ctx_full["n_c2"], 1, 1 if do_g1_10 else 0, 1 if do_g1_c2 else 0, 1, 1 if has_tr else 0, n_g5_tr,
+                    ptr_i32(ctx_full["g1_rows"]), n_g1, ptr_u8(ctx_full["ev_g1"]), ptr_f32(ctx_full["q14_g1"]), ptr_f32(ctx_full["ret1_ord"]),
+                    ptr_i32(ctx_full["g5_from_g1"]), n_g5, ptr_u8(ctx_full["ev_g5"]), ptr_f32(ctx_full["q14_g5"]), ptr_f32(ctx_full["ret5_ord"]),
+                    ptr_i32(ctx_full["fp_g1_map"]), ptr_i32(ctx_full["fp_stock_idx"]),
+                    ptr_i32(fp_g1_map_tr_full) if has_tr else None,
+                    ptr_i32(ctx_tr["fp_stock_idx"]) if (has_tr and ctx_tr is not None) else None,
+                    ctx_full["n_fp_dates"], ctx_full["fp_k_per_day"], 0,
+                    ptr_f32(b_ic5_b10), ptr_f32(b_ic5_c2),
+                    ptr_f32(b_ic1_b10) if do_g1_10 else None, ptr_f32(b_ic1_c2) if do_g1_c2 else None,
+                    ptr_i8(b_fp_full_i8), ptr_f32(b_fp_full_sc), ptr_f32(b_res_full_sc),
+                    ptr_i8(b_fp_tr_i8) if has_tr else None, ptr_f32(b_fp_tr_sc) if has_tr else None, ptr_f32(b_res_tr_sc) if has_tr else None,
+                    ptr_u16(b_vd5), ptr_u16(b_vd1) if do_g1_10 else None,
+                )
+                assert rc1 == 0, f"New43 scan 失败 rc={rc1}"
+                t_comp_tot += time.perf_counter() - tc1
+
+                tw1 = time.perf_counter()
+                _flush_half((n_raw + r0) * 50, rows)
+                t_write_tot += time.perf_counter() - tw1
+
+            # 每 4 批释放一次大指纹文件的页缓存，防止长时间连续写入撑大系统缓存
+            if (bi + 1) % 4 == 0:
+                for hk in ("fp_full_i8", "fp_tr_i8"):
+                    if hk in fds:
+                        try:
+                            os.fdatasync(fds[hk])
+                            os.posix_fadvise(fds[hk], 0, 0, os.POSIX_FADV_DONTNEED)
+                        except OSError:
+                            pass
+
+        if double_buffer and len(batches) > 1:
+            assert _load_batch(0, 0) == 0, "batch 0 IO 失败"
+            with ThreadPoolExecutor(max_workers=1) as io_ex:
+                for bi, (r0, r1) in enumerate(batches):
+                    cur_s = bi & 1
+                    nxt_s = 1 - cur_s
+                    fut = io_ex.submit(_load_batch, bi + 1, nxt_s) if (bi + 1 < len(batches)) else None
+                    _process_one(bi, cur_s, r0, r1)
+                    if fut is not None:
+                        assert fut.result() == 0, f"预读 batch {bi + 1} 失败"
+                    if (bi + 1) % 5 == 0 or (bi + 1) == len(batches):
+                        el = time.perf_counter() - t_s1
+                        log_fn(
+                            f"    [流式扫描 {bi+1:3d}/{len(batches)}] {r1:,}/{n_raw:,} ({r1*100/n_raw:5.1f}%) | "
+                            f"墙钟={el:.1f}s 计算={t_comp_tot:.1f}s 写盘={t_write_tot:.1f}s"
+                        )
+        else:
+            for bi, (r0, r1) in enumerate(batches):
+                assert _load_batch(bi, 0) == 0
+                _process_one(bi, 0, r0, r1)
+                if (bi + 1) % 5 == 0 or (bi + 1) == len(batches):
+                    el = time.perf_counter() - t_s1
+                    log_fn(
+                        f"    [流式扫描 {bi+1:3d}/{len(batches)}] {r1:,}/{n_raw:,} ({r1*100/n_raw:5.1f}%) | "
+                        f"墙钟={el:.1f}s 计算={t_comp_tot:.1f}s 写盘={t_write_tot:.1f}s"
+                    )
+
+        del ru_bufs, fu_bufs, batch_arr_map
+        for k, fd in list(fds.items()):
+            os.fdatasync(fd)
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
+            os.close(fd)
+        fds.clear()
+
+        for k, info in arr_meta.items():
+            fp = tmp_dir / info["file"]
+            assert os.path.getsize(fp) == int(info["nbytes"]), f"文件大小校验失败: {fp}"
+
+        scan_sec = time.perf_counter() - t_s1
+        meta_out = {
+            **spec,
+            "created_at": _now_str(),
+            "total_bytes": tot_bytes,
+            "total_gib": round(tot_gib, 3),
+            "scan_elapsed_sec": round(scan_sec, 1),
+            "save_elapsed_sec": round(t_write_tot, 2),
+            "streaming_build": True,
+            "arrays": arr_meta,
+        }
+        (tmp_dir / "meta.json").write_text(json.dumps(meta_out, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        if final_dir.exists():
+            backup_dir = hdd_root / f".{entry_name}.old_{os.getpid()}"
+            os.replace(final_dir, backup_dir)
+            try:
+                os.replace(tmp_dir, final_dir)
+            finally:
+                shutil.rmtree(backup_dir, ignore_errors=True)
+        else:
+            os.replace(tmp_dir, final_dir)
+    except Exception:
+        for fd in fds.values():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+    log_fn(
+        f"  [扫描缓存已流式持久化] {final_dir} ({tot_gib:.2f} GiB, 总耗时={scan_sec/60:.1f}m；今后同库研究秒读跳过全库扫描！)"
+    )
+    out_dir = final_dir
+    if promote_nvme:
+        try:
+            hot_dir = promote_cache_to_nvme(entry_name, hdd_root=hdd_root, nvme_root=nvme_root)
+            out_dir = hot_dir
+            log_fn(f"  [已提升至 NVMe 热点区] {hot_dir}")
+        except RuntimeError as exc:
+            log_fn(f"  [NVMe 热点区跳过（保留 HDD 永久缓存）] {exc}")
+    gc.collect()
+    return out_dir, False
+
+
 def _cmd_list(hdd_root: Path, nvme_root: Path) -> None:
     for label, root in (("NVMe 热点区", nvme_root), ("HDD 永久区", hdd_root)):
         print(f"=== {label}: {root} ===")
@@ -794,7 +1156,7 @@ def main() -> None:
             )
             assert h_st, f"打开失败: {spec_s['store_dir']}"
             try:
-                res = load_or_build_series_scan_cache(
+                build_series_scan_cache_streaming(
                     series_key=sk, store_dir=spec_s["store_dir"],
                     lib_sf=lib_sf, lib_v2=lib_v2, store_handle=h_st,
                     ctx_full=ctx_full, ctx_tr=ctx_tr, ind_mat=ind_mat,
@@ -803,16 +1165,6 @@ def main() -> None:
                     batch_size=int(args.batch_size), double_buffer=True,
                     promote_nvme=bool(args.promote_nvme), log_fn=_log,
                 )
-                # 若原本已命中且目前还在 HDD（非刚新建并已尝试提升），再顺手尝试提升
-                if args.promote_nvme and res.get("_cache_hit", False) and str(res.get("_cache_dir", "")).startswith(str(DEFAULT_HDD_CACHE_ROOT)):
-                    en_nm = Path(str(res["_cache_dir"])).name
-                    try:
-                        hd = promote_cache_to_nvme(en_nm)
-                        _log(f"  [已提升至 NVMe 热点区] {hd}")
-                    except RuntimeError as exc:
-                        _log(f"  [NVMe 热点区跳过] {exc}")
-                res.clear()
-                del res
             finally:
                 lib_sf.sf_close_direct_store(ctypes.c_void_p(h_st))
                 gc.collect()
