@@ -33,6 +33,7 @@ sys.path.insert(0, "/home/chenzongwei/rust_pyfunc")
 sys.path.insert(0, "/home/chenzongwei/design_whatever")
 sys.path.insert(0, "/home/chenzongwei")
 
+os.environ.setdefault("NUMPY_MADVISE_HUGEPAGE", "0")
 import numpy as np
 
 DEFAULT_HDD_CACHE_ROOT = Path("/hdd/user_home_unsafe/chenzongwei/scan_feature_cache_v2")
