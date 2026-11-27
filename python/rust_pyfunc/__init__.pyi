@@ -1656,6 +1656,34 @@ __all__ = [
     "py_genedp_buysell_fold_names",
     "py_genedp_buysell_fold_slim",
     "py_genedp_buysell_fold_slim_names",
+    "py_huff1_dict",
+    "py_huff1_dict_names",
+    "py_huff2_book",
+    "py_huff2_book_names",
+    "py_huff3_dual",
+    "py_huff3_dual_names",
+    "py_huff4_merge",
+    "py_huff4_merge_names",
+    "py_huff5_bit",
+    "py_huff5_bit_names",
+    "py_huff6_forest",
+    "py_huff6_forest_names",
+    "py_genedp_d14_ts_tv",
+    "py_genedp_d14_ts_tv_names",
+    "py_genedp_d15_score_mat",
+    "py_genedp_d15_score_mat_names",
+    "py_genedp_d10_vol_print",
+    "py_genedp_d10_vol_print_names",
+    "py_genedp_d08_phylo_tree",
+    "py_genedp_d08_phylo_tree_names",
+    "py_genedp_d09_hgt",
+    "py_genedp_d09_hgt_names",
+    "py_genedp_d07_msa",
+    "py_genedp_d07_msa_names",
+    "py_genedp_d13_assembly",
+    "py_genedp_d13_assembly_names",
+    "py_genedp_d06_lead_lag",
+    "py_genedp_d06_lead_lag_names",
     "prepare_anneal_cross_peer_v3_history_from_store",
     "prepare_anneal_cross_peer_v3_history_from_h5",
 ]
@@ -1919,4 +1947,116 @@ def py_genedp_buysell_fold_slim(date: int) -> Tuple[List[str], List[float]]:
 
 def py_genedp_buysell_fold_slim_names() -> List[str]:
     """py_genedp_buysell_fold_slim 的列名（与输出逐列对齐）。"""
+    ...
+
+def py_huff1_dict(date: int) -> Tuple[List[str], List[float]]:
+    """霍夫曼编码系列一：跨时空与跨个体“串台词典”（45,604 列）。"""
+    ...
+
+def py_huff1_dict_names() -> List[str]:
+    """py_huff1_dict 的列名（45,604 列）。"""
+    ...
+
+def py_huff2_book(date: int) -> Tuple[List[str], List[float]]:
+    """霍夫曼编码系列二：十档盘口“空间家谱树”（39,402 列）。"""
+    ...
+
+def py_huff2_book_names() -> List[str]:
+    """py_huff2_book 的列名（39,402 列）。"""
+    ...
+
+def py_huff3_dual(date: int) -> Tuple[List[str], List[float]]:
+    """霍夫曼编码系列三：多测度“同盘异树”（39,240 列）。"""
+    ...
+
+def py_huff3_dual_names() -> List[str]:
+    """py_huff3_dual 的列名（39,240 列）。"""
+    ...
+
+def py_huff4_merge(date: int) -> Tuple[List[str], List[float]]:
+    """霍夫曼编码系列四：搭树“抱团解剖学”与临界台阶突变（37,044 列）。"""
+    ...
+
+def py_huff4_merge_names() -> List[str]:
+    """py_huff4_merge 的列名（37,044 列）。"""
+    ...
+
+def py_huff5_bit(date: int) -> Tuple[List[str], List[float]]:
+    """霍夫曼编码系列五：二阶“0-1 电报带”密码学（33,312 列）。"""
+    ...
+
+def py_huff5_bit_names() -> List[str]:
+    """py_huff5_bit 的列名（33,312 列）。"""
+    ...
+
+def py_huff6_forest(date: int) -> Tuple[List[str], List[float]]:
+    """霍夫曼编码系列六：全市场“吸金座次大树”与跨股“同构家谱”共振（26,480 列）。"""
+    ...
+
+def py_huff6_forest_names() -> List[str]:
+    """py_huff6_forest 的列名（26,480 列）。"""
+    ...
+
+def py_genedp_d14_ts_tv(date: int) -> Tuple[List[str], List[float]]:
+    """基因动态规划 14：转换与颠换（22,464 列）。"""
+    ...
+
+def py_genedp_d14_ts_tv_names() -> List[str]:
+    """py_genedp_d14_ts_tv 的列名（22,464 列）。"""
+    ...
+
+def py_genedp_d15_score_mat(date: int) -> Tuple[List[str], List[float]]:
+    """基因动态规划 15：让市场学计分表（18,960 列）。"""
+    ...
+
+def py_genedp_d15_score_mat_names() -> List[str]:
+    """py_genedp_d15_score_mat 的列名（18,960 列）。"""
+    ...
+
+def py_genedp_d10_vol_print(date: int) -> Tuple[List[str], List[float]]:
+    """基因动态规划 10：单量指纹（19,368 列）。"""
+    ...
+
+def py_genedp_d10_vol_print_names() -> List[str]:
+    """py_genedp_d10_vol_print 的列名（19,368 列）。"""
+    ...
+
+def py_genedp_d08_phylo_tree(date: int) -> Tuple[List[str], List[float]]:
+    """基因动态规划 08：演化树（27,884 列）。"""
+    ...
+
+def py_genedp_d08_phylo_tree_names() -> List[str]:
+    """py_genedp_d08_phylo_tree 的列名（27,884 列）。"""
+    ...
+
+def py_genedp_d09_hgt(date: int) -> Tuple[List[str], List[float]]:
+    """基因动态规划 09：基因水平转移（22,608 列）。"""
+    ...
+
+def py_genedp_d09_hgt_names() -> List[str]:
+    """py_genedp_d09_hgt 的列名（22,608 列）。"""
+    ...
+
+def py_genedp_d07_msa(date: int) -> Tuple[List[str], List[float]]:
+    """基因动态规划 07：多序列比对（31,248 列）。"""
+    ...
+
+def py_genedp_d07_msa_names() -> List[str]:
+    """py_genedp_d07_msa 的列名（31,248 列）。"""
+    ...
+
+def py_genedp_d13_assembly(date: int) -> Tuple[List[str], List[float]]:
+    """基因动态规划 13：基因组组装（32,712 列）。"""
+    ...
+
+def py_genedp_d13_assembly_names() -> List[str]:
+    """py_genedp_d13_assembly 的列名（32,712 列）。"""
+    ...
+
+def py_genedp_d06_lead_lag(date: int) -> Tuple[List[str], List[float]]:
+    """基因动态规划 06：领先滞后（36,984 列）。"""
+    ...
+
+def py_genedp_d06_lead_lag_names() -> List[str]:
+    """py_genedp_d06_lead_lag 的列名（36,984 列）。"""
     ...

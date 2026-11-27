@@ -230,6 +230,33 @@ def find_existing_cache_dir(
     return None, None, False
 
 
+def _write_array_nocache(fpath: Path, arr: np.ndarray, chunk_bytes: int = 64 * 1024 * 1024) -> int:
+    """分块顺序落盘并定期释放 OS 页缓存，防止 100~250 GiB 缓存写出时撑爆 cgroup 文件缓存额度。"""
+    mv = memoryview(np.ascontiguousarray(arr)).cast("B")
+    total = len(mv)
+    fd = os.open(fpath, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o664)
+    try:
+        off = 0
+        while off < total:
+            end = min(total, off + chunk_bytes)
+            sub = mv[off:end]
+            pos = 0
+            while pos < len(sub):
+                n = os.write(fd, sub[pos:])
+                if n <= 0:
+                    raise OSError(f"写入缓存文件中断: {fpath} offset={off + pos}")
+                pos += n
+            try:
+                os.fdatasync(fd)
+                os.posix_fadvise(fd, off, end - off, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
+            off = end
+    finally:
+        os.close(fd)
+    return total
+
+
 def save_scan_cache(
     entry_name: str,
     spec: dict,
@@ -237,10 +264,18 @@ def save_scan_cache(
     *,
     cache_root: Path = DEFAULT_HDD_CACHE_ROOT,
     scan_elapsed_sec: float | None = None,
+    min_free_gib: float = 500.0,
 ) -> Path:
-    """原子化落盘 Stage 1 扫描数组（原始二进制，支持后续秒级 memmap 或顺序加载）。"""
+    """原子化落盘 Stage 1 扫描数组（原始二进制，不污染页缓存，支持后续秒级 memmap 或顺序加载）。"""
     _check_not_home_path(cache_root)
     cache_root.mkdir(parents=True, exist_ok=True)
+    need_bytes = sum(int(np.ascontiguousarray(a, dtype=np.dtype(ARRAY_DTYPES[k])).nbytes) for k, a in arrays.items() if a is not None and k in ARRAY_DTYPES)
+    free_gib = shutil.disk_usage(cache_root).free / (1024**3)
+    need_gib = need_bytes / (1024**3)
+    if free_gib - need_gib < min_free_gib:
+        raise RuntimeError(
+            f"扫描缓存目标盘剩余空间不足安全余量: {cache_root} 空闲 {free_gib:.1f} GiB - 需写 {need_gib:.1f} GiB < 最低保留 {min_free_gib:.0f} GiB"
+        )
     final_dir = cache_root / entry_name
     tmp_dir = cache_root / f".{entry_name}.tmp_{os.getpid()}_{int(time.time())}"
     if tmp_dir.exists():
@@ -259,9 +294,7 @@ def save_scan_cache(
             a = np.ascontiguousarray(arr, dtype=np.dtype(ARRAY_DTYPES[k]))
             fname = f"{k}.bin"
             fpath = tmp_dir / fname
-            with open(fpath, "wb") as fh:
-                a.tofile(fh)
-            sz = int(a.nbytes)
+            sz = _write_array_nocache(fpath, a)
             assert os.path.getsize(fpath) == sz, f"写入长度校验失败: {fpath}"
             arr_meta[k] = {
                 "file": fname,

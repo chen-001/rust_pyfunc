@@ -2424,6 +2424,9 @@ def screen_super_v2_or_ext_from_context(
     hbs_lineage_mode: str = "lineage",
     hbs_track_cands: int = 64,
     batch_size: int = 800,
+    scan_cache_hdd_root: str | None = None,
+    scan_cache_series_key: str | None = None,
+    scan_cache_canonical_store_dir: str | None = None,
     log_fn: Callable[[str], None] | None = None,
 ) -> dict:
     """四开关黑旋风统一筛选+物化入口（支持 super_v2 / super_v2_full / super_a3_experimental / super_hbs_experimental 任意组合）。"""
@@ -2493,69 +2496,160 @@ def screen_super_v2_or_ext_from_context(
 
     u16_bank: StreamingRawU16Bank | None = None
     try:
-        # ---- Stage 1: Rust 单趟流式扫描（50 面或 93 面，同步产出 10B+C2 与 32k 指纹） ----
+        # ---- Stage 1: Rust 单趟流式扫描（50 面或 93 面，同步产出 10B+C2 与 32k 指纹；支持命中/持久化本地 HDD 扫描缓存） ----
         t_s1 = time.perf_counter()
-        ic5_b10 = np.empty((m_tot, n_g5), dtype=np.float32)
-        ic5_c2 = np.empty((m_tot, n_g5), dtype=np.float32) if do_g5_c2 else None
-        ic1_b10 = np.empty((m_tot, n_g1), dtype=np.float32) if do_g1_10 else None
-        ic1_c2 = np.empty((m_tot, n_g1), dtype=np.float32) if do_g1_c2 else None
-        fp_i8 = np.empty((m_tot, d_fp), dtype=np.int8)
-        fp_sc = np.empty(m_tot, dtype=np.float32)
-        res_sc = np.empty(m_tot, dtype=np.float32)
-        vd5 = np.empty(m_tot, dtype=np.uint16)
-        vd1 = np.empty(m_tot, dtype=np.uint16) if do_g1_10 else None
-
-        bs = min(int(batch_size), n_raw)
-        batch_ru = np.empty((bs, t_len, n_stocks), dtype=np.uint16)
-        batch_fu = np.empty((bs, t_len, n_stocks), dtype=np.uint16)
-
-        for r0 in range(0, n_raw, bs):
-            r1 = min(n_raw, r0 + bs)
-            nb = r1 - r0
-            st_cols = np.ascontiguousarray(valid_store_cols[r0:r1], dtype=np.int32)
-            rc_io = lib.sf_load_and_rank_store_cols_u16(
-                ctypes.c_void_p(store_handle), ptr_i32(st_cols), nb, ptr_u16(batch_ru), ptr_u16(batch_fu),
+        _cache_mod = None
+        _cache_entry_name = None
+        _cache_spec = None
+        _cache_hdd_path = None
+        _cache_hit_arrays = None
+        if scan_cache_hdd_root:
+            import sys as _sys
+            if "/home/chenzongwei/rust_pyfunc" not in _sys.path:
+                _sys.path.insert(0, "/home/chenzongwei/rust_pyfunc")
+            import scan_feature_cache as _sfc
+            _cache_mod = _sfc
+            _cache_hdd_path = Path(scan_cache_hdd_root)
+            _skey = str(scan_cache_series_key or disp)
+            _canon_store = str(scan_cache_canonical_store_dir or store_dir)
+            _fmode = "v2_93" if super_v2 else "b0_50"
+            _cache_entry_name, _cache_spec = _sfc.compute_scan_fingerprint(
+                series_key=_skey,
+                store_dir=_canon_store,
+                raw_names=raw_names,
+                valid_store_cols=valid_store_cols,
+                dates=ctx_work["dates"],
+                stocks=[str(s) for s in ctx_work["stocks"]],
+                n_g5=n_g5,
+                n_g1=n_g1,
+                n_g5_tr=0,
+                d_fp=d_fp,
+                fp_k_per_day=int(ctx_work["fp_k_per_day"]),
+                train_end_date=None,
+                faces_mode=_fmode,
+                do_causal=False,
+                do_g1_10=do_g1_10,
+                do_g1_c2=do_g1_c2,
             )
-            if rc_io != 0:
-                raise RuntimeError(f"sf_load_and_rank_store_cols_u16 failed rc={rc_io}")
-
-            rc_b0 = lib.sf_v2_scan_batch_b0_50faces_dual_g5g1(
-                ptr_u16(batch_ru), ptr_u16(batch_fu), nb, t_len, n_stocks, ptr_u8(ctx_work["win_len_turn"]),
-                ctx_work["n_b10"], ctx_work["n_c2"],
-                1 if do_g5_c2 else 0, 1 if do_g1_10 else 0, 1 if do_g1_c2 else 0, 1, 0, 0,
-                ptr_i32(ctx_work["g1_rows"]), n_g1, ptr_u8(ctx_work["ev_g1"]), ptr_f32(ctx_work["q14_g1"]), ptr_f32(ctx_work["ret1_ord"]),
-                ptr_i32(ctx_work["g5_from_g1"]), n_g5, ptr_u8(ctx_work["ev_g5"]), ptr_f32(ctx_work["q14_g5"]), ptr_f32(ctx_work["ret5_ord"]),
-                ptr_i32(ctx_work["fp_g1_map"]), ptr_i32(ctx_work["fp_stock_idx"]), None, None,
-                ctx_work["n_fp_dates"], ctx_work["fp_k_per_day"], r0,
-                ptr_f32(ic5_b10), ptr_f32(ic5_c2) if do_g5_c2 else None,
-                ptr_f32(ic1_b10) if do_g1_10 else None, ptr_f32(ic1_c2) if do_g1_c2 else None,
-                ptr_i8(fp_i8), ptr_f32(fp_sc), ptr_f32(res_sc),
-                None, None, None, ptr_u16(vd5), ptr_u16(vd1) if do_g1_10 else None,
+            _hit_dir, _hit_meta, _is_sliced = _sfc.find_existing_cache_dir(
+                _cache_entry_name,
+                _cache_spec,
+                hdd_root=_cache_hdd_path,
+                nvme_root=_sfc.DEFAULT_NVME_HOT_ROOT,
+                allow_slice_from_v2_93=True,
             )
-            if rc_b0 != 0:
-                raise RuntimeError(f"sf_v2_scan_batch_b0_50faces_dual_g5g1 failed rc={rc_b0}")
+            if _hit_dir is not None and _hit_meta is not None:
+                _log(
+                    f"  [Stage 1 扫描缓存命中] {_hit_dir} ({_hit_meta.get('total_gib', 0.0):.2f} GiB"
+                    f"{', 从93面切片复用50面' if _is_sliced else ''})，直接秒级加载！",
+                    log_fn,
+                )
+                _cache_hit_arrays = _sfc.load_scan_cache(_hit_dir, _hit_meta, slice_to_b0=_is_sliced, use_mmap=False)
 
-            if super_v2:
-                rc_n43 = lib.sf_v2_scan_batch_new43_dual_g5g1(
-                    ptr_u16(batch_ru), ptr_u16(batch_fu), ptr_i8(ind_mat), nb, t_len, n_stocks, ptr_u8(ctx_work["win_len_turn"]),
+        if _cache_hit_arrays is not None:
+            ic5_b10 = _cache_hit_arrays["ic5_b10"]
+            ic5_c2 = _cache_hit_arrays["ic5_c2"] if do_g5_c2 else None
+            ic1_b10 = _cache_hit_arrays["ic1_b10"] if do_g1_10 else None
+            ic1_c2 = _cache_hit_arrays["ic1_c2"] if do_g1_c2 else None
+            fp_i8 = _cache_hit_arrays["fp_full_i8"]
+            fp_sc = _cache_hit_arrays["fp_full_sc"]
+            res_sc = _cache_hit_arrays["res_full_sc"]
+            vd5 = _cache_hit_arrays["vd5_all"]
+            vd1 = _cache_hit_arrays["vd1_all"] if do_g1_10 else None
+            _log(
+                f"  [Stage 1 扫描缓存加载完成] n_raw={n_raw:,}, faces={'93' if super_v2 else '50'}, 耗时={time.perf_counter()-t_s1:.1f}s",
+                log_fn,
+            )
+        else:
+            ic5_b10 = np.empty((m_tot, n_g5), dtype=np.float32)
+            ic5_c2 = np.empty((m_tot, n_g5), dtype=np.float32) if do_g5_c2 else None
+            ic1_b10 = np.empty((m_tot, n_g1), dtype=np.float32) if do_g1_10 else None
+            ic1_c2 = np.empty((m_tot, n_g1), dtype=np.float32) if do_g1_c2 else None
+            fp_i8 = np.empty((m_tot, d_fp), dtype=np.int8)
+            fp_sc = np.empty(m_tot, dtype=np.float32)
+            res_sc = np.empty(m_tot, dtype=np.float32)
+            vd5 = np.empty(m_tot, dtype=np.uint16)
+            vd1 = np.empty(m_tot, dtype=np.uint16) if do_g1_10 else None
+
+            bs = min(int(batch_size), n_raw)
+            batch_ru = np.empty((bs, t_len, n_stocks), dtype=np.uint16)
+            batch_fu = np.empty((bs, t_len, n_stocks), dtype=np.uint16)
+
+            for r0 in range(0, n_raw, bs):
+                r1 = min(n_raw, r0 + bs)
+                nb = r1 - r0
+                st_cols = np.ascontiguousarray(valid_store_cols[r0:r1], dtype=np.int32)
+                rc_io = lib.sf_load_and_rank_store_cols_u16(
+                    ctypes.c_void_p(store_handle), ptr_i32(st_cols), nb, ptr_u16(batch_ru), ptr_u16(batch_fu),
+                )
+                if rc_io != 0:
+                    raise RuntimeError(f"sf_load_and_rank_store_cols_u16 failed rc={rc_io}")
+
+                rc_b0 = lib.sf_v2_scan_batch_b0_50faces_dual_g5g1(
+                    ptr_u16(batch_ru), ptr_u16(batch_fu), nb, t_len, n_stocks, ptr_u8(ctx_work["win_len_turn"]),
                     ctx_work["n_b10"], ctx_work["n_c2"],
                     1 if do_g5_c2 else 0, 1 if do_g1_10 else 0, 1 if do_g1_c2 else 0, 1, 0, 0,
                     ptr_i32(ctx_work["g1_rows"]), n_g1, ptr_u8(ctx_work["ev_g1"]), ptr_f32(ctx_work["q14_g1"]), ptr_f32(ctx_work["ret1_ord"]),
                     ptr_i32(ctx_work["g5_from_g1"]), n_g5, ptr_u8(ctx_work["ev_g5"]), ptr_f32(ctx_work["q14_g5"]), ptr_f32(ctx_work["ret5_ord"]),
                     ptr_i32(ctx_work["fp_g1_map"]), ptr_i32(ctx_work["fp_stock_idx"]), None, None,
-                    ctx_work["n_fp_dates"], ctx_work["fp_k_per_day"], n_raw + r0,
+                    ctx_work["n_fp_dates"], ctx_work["fp_k_per_day"], r0,
                     ptr_f32(ic5_b10), ptr_f32(ic5_c2) if do_g5_c2 else None,
                     ptr_f32(ic1_b10) if do_g1_10 else None, ptr_f32(ic1_c2) if do_g1_c2 else None,
                     ptr_i8(fp_i8), ptr_f32(fp_sc), ptr_f32(res_sc),
                     None, None, None, ptr_u16(vd5), ptr_u16(vd1) if do_g1_10 else None,
                 )
-                if rc_n43 != 0:
-                    raise RuntimeError(f"sf_v2_scan_batch_new43_dual_g5g1 failed rc={rc_n43}")
+                if rc_b0 != 0:
+                    raise RuntimeError(f"sf_v2_scan_batch_b0_50faces_dual_g5g1 failed rc={rc_b0}")
 
-        del batch_ru, batch_fu
-        gc.collect()
-        _trim_malloc()
-        _log(f"  [Stage 1 流式扫描完成] n_raw={n_raw:,}, faces={'93' if super_v2 else '50'}, 耗时={time.perf_counter()-t_s1:.1f}s", log_fn)
+                if super_v2:
+                    rc_n43 = lib.sf_v2_scan_batch_new43_dual_g5g1(
+                        ptr_u16(batch_ru), ptr_u16(batch_fu), ptr_i8(ind_mat), nb, t_len, n_stocks, ptr_u8(ctx_work["win_len_turn"]),
+                        ctx_work["n_b10"], ctx_work["n_c2"],
+                        1 if do_g5_c2 else 0, 1 if do_g1_10 else 0, 1 if do_g1_c2 else 0, 1, 0, 0,
+                        ptr_i32(ctx_work["g1_rows"]), n_g1, ptr_u8(ctx_work["ev_g1"]), ptr_f32(ctx_work["q14_g1"]), ptr_f32(ctx_work["ret1_ord"]),
+                        ptr_i32(ctx_work["g5_from_g1"]), n_g5, ptr_u8(ctx_work["ev_g5"]), ptr_f32(ctx_work["q14_g5"]), ptr_f32(ctx_work["ret5_ord"]),
+                        ptr_i32(ctx_work["fp_g1_map"]), ptr_i32(ctx_work["fp_stock_idx"]), None, None,
+                        ctx_work["n_fp_dates"], ctx_work["fp_k_per_day"], n_raw + r0,
+                        ptr_f32(ic5_b10), ptr_f32(ic5_c2) if do_g5_c2 else None,
+                        ptr_f32(ic1_b10) if do_g1_10 else None, ptr_f32(ic1_c2) if do_g1_c2 else None,
+                        ptr_i8(fp_i8), ptr_f32(fp_sc), ptr_f32(res_sc),
+                        None, None, None, ptr_u16(vd5), ptr_u16(vd1) if do_g1_10 else None,
+                    )
+                    if rc_n43 != 0:
+                        raise RuntimeError(f"sf_v2_scan_batch_new43_dual_g5g1 failed rc={rc_n43}")
+
+            del batch_ru, batch_fu
+            gc.collect()
+            _trim_malloc()
+            scan_elapsed = time.perf_counter() - t_s1
+            _log(f"  [Stage 1 流式扫描完成] n_raw={n_raw:,}, faces={'93' if super_v2 else '50'}, 耗时={scan_elapsed:.1f}s", log_fn)
+
+            if _cache_mod is not None and _cache_entry_name is not None and _cache_spec is not None and _cache_hdd_path is not None:
+                t_save = time.perf_counter()
+                save_spec = dict(_cache_spec)
+                if scan_cache_canonical_store_dir and str(Path(scan_cache_canonical_store_dir).resolve()) != str(Path(store_dir).resolve()):
+                    save_spec["source_staging_store_dir"] = str(Path(store_dir).resolve())
+                saved_path = _cache_mod.save_scan_cache(
+                    _cache_entry_name,
+                    save_spec,
+                    {
+                        "ic5_b10": ic5_b10,
+                        "ic5_c2": ic5_c2,
+                        "ic1_b10": ic1_b10,
+                        "ic1_c2": ic1_c2,
+                        "fp_full_i8": fp_i8,
+                        "fp_full_sc": fp_sc,
+                        "res_full_sc": res_sc,
+                        "vd5_all": vd5,
+                        "vd1_all": vd1,
+                    },
+                    cache_root=_cache_hdd_path,
+                    scan_elapsed_sec=scan_elapsed,
+                )
+                _log(
+                    f"  [Stage 1 扫描特征缓存已落盘] {saved_path}（耗时={time.perf_counter()-t_save:.1f}s，后续跨系列研究可直接秒读）",
+                    log_fn,
+                )
 
         # 构建轨道掩码 + 预热 Top-slab_cap 内存 u16_bank
         idx_all = np.arange(m_tot, dtype=np.int64)

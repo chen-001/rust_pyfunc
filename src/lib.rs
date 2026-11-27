@@ -158,6 +158,20 @@ pub mod genedp_self_repeat_align;
 pub mod genedp_mirror_align;
 pub mod genedp_buysell_fold;
 pub mod genedp_buysell_fold_slim;
+pub mod huff1_dict;
+pub mod huff2_book;
+pub mod huff3_dual;
+pub mod huff4_merge;
+pub mod huff5_bit;
+pub mod huff6_forest;
+pub mod genedp_d14_ts_tv;
+pub mod genedp_d15_score_mat;
+pub mod genedp_d10_vol_print;
+pub mod genedp_d08_phylo_tree;
+pub mod genedp_d09_hgt;
+pub mod genedp_d07_msa;
+pub mod genedp_d13_assembly;
+pub mod genedp_d06_lead_lag;
 pub mod relaynet_six_people;
 pub mod cross_section_example_metrics;
 pub mod dijkstra_metrics;
@@ -1760,6 +1774,34 @@ fn rust_pyfunc(_py: Python, m: &PyModule) -> PyResult<()> {
         genedp_buysell_fold_slim::py_genedp_buysell_fold_slim_names,
         m
     )?)?;
+    let _ = m.add_function(wrap_pyfunction!(huff1_dict::py_huff1_dict, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(huff1_dict::py_huff1_dict_names, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(huff2_book::py_huff2_book, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(huff2_book::py_huff2_book_names, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(huff3_dual::py_huff3_dual, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(huff3_dual::py_huff3_dual_names, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(huff4_merge::py_huff4_merge, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(huff4_merge::py_huff4_merge_names, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(huff5_bit::py_huff5_bit, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(huff5_bit::py_huff5_bit_names, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(huff6_forest::py_huff6_forest, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(huff6_forest::py_huff6_forest_names, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(genedp_d14_ts_tv::py_genedp_d14_ts_tv, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(genedp_d14_ts_tv::py_genedp_d14_ts_tv_names, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(genedp_d15_score_mat::py_genedp_d15_score_mat, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(genedp_d15_score_mat::py_genedp_d15_score_mat_names, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(genedp_d10_vol_print::py_genedp_d10_vol_print, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(genedp_d10_vol_print::py_genedp_d10_vol_print_names, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(genedp_d08_phylo_tree::py_genedp_d08_phylo_tree, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(genedp_d08_phylo_tree::py_genedp_d08_phylo_tree_names, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(genedp_d09_hgt::py_genedp_d09_hgt, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(genedp_d09_hgt::py_genedp_d09_hgt_names, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(genedp_d07_msa::py_genedp_d07_msa, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(genedp_d07_msa::py_genedp_d07_msa_names, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(genedp_d13_assembly::py_genedp_d13_assembly, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(genedp_d13_assembly::py_genedp_d13_assembly_names, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(genedp_d06_lead_lag::py_genedp_d06_lead_lag, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(genedp_d06_lead_lag::py_genedp_d06_lead_lag_names, m)?)?;
     let _ = m.add_function(wrap_pyfunction!(
         anneal_cross_peer_v3_metrics::py_anneal_cross_peer_v3_profile,
         m

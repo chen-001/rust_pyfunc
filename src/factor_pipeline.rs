@@ -4153,6 +4153,20 @@ pub fn run_factor_pipeline_cross_section(
         "genedp_mirror_align",
         "genedp_buysell_fold",
         "genedp_buysell_fold_slim",
+        "huff1_dict",
+        "huff2_book",
+        "huff3_dual",
+        "huff4_merge",
+        "huff5_bit",
+        "huff6_forest",
+        "genedp_d14_ts_tv",
+        "genedp_d15_score_mat",
+        "genedp_d10_vol_print",
+        "genedp_d08_phylo_tree",
+        "genedp_d09_hgt",
+        "genedp_d07_msa",
+        "genedp_d13_assembly",
+        "genedp_d06_lead_lag",
     ];
     if !known.contains(&pipeline_name.as_str()) && !pipeline_name.starts_with("okay_") {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(

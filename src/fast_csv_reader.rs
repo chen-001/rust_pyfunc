@@ -71,6 +71,17 @@ fn read_file_bytes_with<T>(
 /// 注意：必须在 mmap 解除映射之后再调——映射还在时页丢不掉。
 /// 丢缓存只是省内存的提示，失败不影响读取结果，所以这里不返回错误。
 #[cfg(unix)]
+fn advise_sequential_file(file: &File) {
+    use std::os::unix::io::AsRawFd;
+    unsafe {
+        libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+    }
+}
+
+#[cfg(not(unix))]
+fn advise_sequential_file(_file: &File) {}
+
+#[cfg(unix)]
 fn drop_page_cache_file(file: &File) {
     use std::os::unix::io::AsRawFd;
     unsafe {
@@ -80,6 +91,79 @@ fn drop_page_cache_file(file: &File) {
 
 #[cfg(not(unix))]
 fn drop_page_cache_file(_file: &File) {}
+
+#[inline(always)]
+fn trim_trailing_cr(line: &[u8]) -> &[u8] {
+    let len = line.len();
+    if len > 0 && line[len - 1] == b'\r' {
+        &line[..len - 1]
+    } else {
+        line
+    }
+}
+
+const STREAM_CHUNK_BUF_SIZE: usize = 256 * 1024;
+const STREAM_CHUNK_SHRINK_THRESHOLD: usize = 1024 * 1024;
+
+thread_local! {
+    static CSV_STREAM_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn stream_file_lines_into<F: FnMut(&[u8])>(
+    file: &mut File,
+    buf: &mut Vec<u8>,
+    mut on_line: F,
+) -> std::io::Result<()> {
+    advise_sequential_file(file);
+    if buf.len() < STREAM_CHUNK_BUF_SIZE {
+        buf.resize(STREAM_CHUNK_BUF_SIZE, 0);
+    }
+    let mut valid_len = 0usize;
+    loop {
+        let n = file.read(&mut buf[valid_len..])?;
+        if n == 0 {
+            if valid_len > 0 {
+                on_line(trim_trailing_cr(&buf[..valid_len]));
+            }
+            break;
+        }
+        valid_len += n;
+        let mut pos = 0usize;
+        while let Some(rel) = memchr::memchr(b'\n', &buf[pos..valid_len]) {
+            let end = pos + rel;
+            on_line(trim_trailing_cr(&buf[pos..end]));
+            pos = end + 1;
+        }
+        let rem = valid_len - pos;
+        if rem > 0 {
+            if rem == buf.len() {
+                buf.resize(buf.len() * 2, 0);
+            } else {
+                buf.copy_within(pos..valid_len, 0);
+            }
+        }
+        valid_len = rem;
+    }
+    if buf.len() > STREAM_CHUNK_SHRINK_THRESHOLD {
+        buf.truncate(STREAM_CHUNK_BUF_SIZE);
+        buf.shrink_to(STREAM_CHUNK_BUF_SIZE);
+    }
+    Ok(())
+}
+
+fn stream_file_lines_tls<F: FnMut(&[u8])>(
+    file: &mut File,
+    on_line: F,
+) -> std::io::Result<()> {
+    CSV_STREAM_BUF.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            stream_file_lines_into(file, &mut buf, on_line)
+        } else {
+            let mut tmp = vec![0u8; STREAM_CHUNK_BUF_SIZE];
+            stream_file_lines_into(file, &mut tmp, on_line)
+        }
+    })
+}
 
 /// 单条逐笔成交记录（已预处理）。
 ///
@@ -251,6 +335,190 @@ pub fn with_csv_path_bytes<T>(
     let res = read_file_bytes_with(&mut file, file_size, parse_fn);
     drop_page_cache_file(&file);
     res
+}
+
+/// 统一底层 Level2 文件流式逐行读取入口（256 KiB L2 缓存常驻固定块，零整文件分配）：
+/// - 单次 `File::open` + `POSIX_FADV_SEQUENTIAL` 预读提示
+/// - 复用线程局部 256 KiB 分块缓冲逐行扫描（`memchr`），避免超大文件堆扩容
+/// - 读取完成后无条件调用 `POSIX_FADV_DONTNEED` 释放 OS 页缓存
+pub fn with_stock_csv_lines<F: FnMut(&[u8])>(
+    date: i64,
+    subdir: &str,
+    filename: &str,
+    on_line: F,
+) -> std::io::Result<()> {
+    let mut file = open_stock_file(date, subdir, filename)?;
+    let res = stream_file_lines_tls(&mut file, on_line);
+    drop_page_cache_file(&file);
+    res
+}
+
+/// 统一底层逐笔成交（`transaction`）流式逐行读取入口（256 KiB 分块 + `POSIX_FADV_DONTNEED`）。
+#[inline]
+pub fn with_transaction_csv_lines<F: FnMut(&[u8])>(
+    code: &str,
+    date: i64,
+    on_line: F,
+) -> std::io::Result<()> {
+    let filename = format!("{}_{}_transaction.csv", code, date);
+    with_stock_csv_lines(date, "transaction", &filename, on_line)
+}
+
+/// 统一底层盘口快照（`market_data`）流式逐行读取入口（256 KiB 分块 + `POSIX_FADV_DONTNEED`）。
+#[inline]
+pub fn with_market_csv_lines<F: FnMut(&[u8])>(
+    code: &str,
+    date: i64,
+    on_line: F,
+) -> std::io::Result<()> {
+    let filename = format!("{}_{}_market_data.csv", code, date);
+    with_stock_csv_lines(date, "market_data", &filename, on_line)
+}
+
+/// 统一底层按显式路径流式逐行读取 Level2 CSV（256 KiB 分块 + `POSIX_FADV_DONTNEED`）。
+pub fn with_csv_path_lines<F: FnMut(&[u8])>(
+    path: &std::path::Path,
+    on_line: F,
+) -> std::io::Result<()> {
+    let mut file = File::open(path)?;
+    let res = stream_file_lines_tls(&mut file, on_line);
+    drop_page_cache_file(&file);
+    res
+}
+
+const STREAM_CHUNK_1M_SIZE: usize = 1024 * 1024;
+const STREAM_CHUNK_1M_SHRINK_THRESHOLD: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    static CSV_CHUNK_1M_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn stream_file_chunks_into<F: FnMut(&[u8]) -> bool>(
+    file: &mut File,
+    buf: &mut Vec<u8>,
+    mut on_chunk: F,
+) -> std::io::Result<()> {
+    advise_sequential_file(file);
+    if buf.len() < STREAM_CHUNK_1M_SIZE {
+        buf.resize(STREAM_CHUNK_1M_SIZE, 0);
+    }
+    let mut carry = 0usize;
+    loop {
+        if carry == buf.len() {
+            let new_len = buf.len() * 2;
+            buf.resize(new_len, 0);
+        }
+        let n = match file.read(&mut buf[carry..]) {
+            Ok(n) => n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if n == 0 {
+            if carry > 0 {
+                let _ = on_chunk(&buf[..carry]);
+            }
+            break;
+        }
+        let end = carry + n;
+        if let Some(last_nl) = memchr::memrchr(b'\n', &buf[..end]) {
+            let keep_going = on_chunk(&buf[..last_nl]);
+            if !keep_going {
+                break;
+            }
+            let rem = end - (last_nl + 1);
+            if rem > 0 {
+                buf.copy_within((last_nl + 1)..end, 0);
+            }
+            carry = rem;
+        } else {
+            carry = end;
+        }
+    }
+    if buf.len() > STREAM_CHUNK_1M_SHRINK_THRESHOLD {
+        buf.truncate(STREAM_CHUNK_1M_SIZE);
+        buf.shrink_to(STREAM_CHUNK_1M_SIZE);
+    }
+    Ok(())
+}
+
+fn stream_file_chunks_tls<F: FnMut(&[u8]) -> bool>(
+    file: &mut File,
+    on_chunk: F,
+) -> std::io::Result<()> {
+    CSV_CHUNK_1M_BUF.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            stream_file_chunks_into(file, &mut buf, on_chunk)
+        } else {
+            let mut tmp = vec![0u8; STREAM_CHUNK_1M_SIZE];
+            stream_file_chunks_into(file, &mut tmp, on_chunk)
+        }
+    })
+}
+
+/// 统一底层 Level2 文件按完整行对齐的 1 MiB 流式分块读取入口（支持回调返回 `false` 提前退出）：
+/// - 单次 `File::open` + `POSIX_FADV_SEQUENTIAL`
+/// - 复用线程局部 1 MiB 固定块缓冲，每次回调传入以 `\n` 截断的完整行块（不含尾部 `\n`）
+/// - 无论正常完成或提前退出，均无条件调用 `POSIX_FADV_DONTNEED` 释放 OS 页缓存
+pub fn with_stock_csv_chunks<F: FnMut(&[u8]) -> bool>(
+    date: i64,
+    subdir: &str,
+    filename: &str,
+    on_chunk: F,
+) -> std::io::Result<()> {
+    let mut file = open_stock_file(date, subdir, filename)?;
+    let res = stream_file_chunks_tls(&mut file, on_chunk);
+    drop_page_cache_file(&file);
+    res
+}
+
+/// 统一底层逐笔成交（`transaction`）1 MiB 对齐分块流式读取入口（支持早退 + `POSIX_FADV_DONTNEED`）。
+#[inline]
+pub fn with_transaction_csv_chunks<F: FnMut(&[u8]) -> bool>(
+    code: &str,
+    date: i64,
+    on_chunk: F,
+) -> std::io::Result<()> {
+    let filename = format!("{}_{}_transaction.csv", code, date);
+    with_stock_csv_chunks(date, "transaction", &filename, on_chunk)
+}
+
+/// 统一底层盘口快照（`market_data`）1 MiB 对齐分块流式读取入口（支持早退 + `POSIX_FADV_DONTNEED`）。
+#[inline]
+pub fn with_market_csv_chunks<F: FnMut(&[u8]) -> bool>(
+    code: &str,
+    date: i64,
+    on_chunk: F,
+) -> std::io::Result<()> {
+    let filename = format!("{}_{}_market_data.csv", code, date);
+    with_stock_csv_chunks(date, "market_data", &filename, on_chunk)
+}
+
+/// 查询某只股票 Level2 文件字节长度（供 LPT 负载均衡按文件大小降序调度，不读文件内容）。
+#[inline]
+pub fn stock_csv_file_size(date: i64, subdir: &str, filename: &str) -> u64 {
+    let roots = crate::data_paths::level2_roots();
+    let date_str = date.to_string();
+    for root in &roots {
+        let p = root.join(&date_str).join(subdir).join(filename);
+        if let Ok(meta) = std::fs::metadata(&p) {
+            return meta.len();
+        }
+    }
+    0
+}
+
+/// 查询某只股票逐笔成交文件大小（字节），缺失返回 0。
+#[inline]
+pub fn transaction_csv_file_size(code: &str, date: i64) -> u64 {
+    let filename = format!("{}_{}_transaction.csv", code, date);
+    stock_csv_file_size(date, "transaction", &filename)
+}
+
+/// 查询某只股票盘口快照文件大小（字节），缺失返回 0。
+#[inline]
+pub fn market_csv_file_size(code: &str, date: i64) -> u64 {
+    let filename = format!("{}_{}_market_data.csv", code, date);
+    stock_csv_file_size(date, "market_data", &filename)
 }
 
 /// 把代码字段规范成“去掉前导 0 的纯数字”，用于按数值比较股票代码。

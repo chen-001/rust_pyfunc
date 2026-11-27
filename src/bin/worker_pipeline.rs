@@ -262,6 +262,90 @@ fn main() {
                             rust_pyfunc::genedp_buysell_fold_slim::N_FACTORS,
                             "genedp_buysell_fold_slim",
                         )
+                    } else if pipeline_name == "huff1_dict" {
+                        flat_from_res(
+                            rust_pyfunc::huff1_dict::compute_huff1_dict_full(date),
+                            rust_pyfunc::huff1_dict::N_FACTORS,
+                            "huff1_dict",
+                        )
+                    } else if pipeline_name == "huff2_book" {
+                        flat_from_res(
+                            rust_pyfunc::huff2_book::compute_huff2_book_full(date),
+                            rust_pyfunc::huff2_book::N_FACTORS,
+                            "huff2_book",
+                        )
+                    } else if pipeline_name == "huff3_dual" {
+                        flat_from_res(
+                            rust_pyfunc::huff3_dual::compute_huff3_dual_full(date),
+                            rust_pyfunc::huff3_dual::N_FACTORS,
+                            "huff3_dual",
+                        )
+                    } else if pipeline_name == "huff4_merge" {
+                        flat_from_res(
+                            rust_pyfunc::huff4_merge::compute_huff4_merge_full(date),
+                            rust_pyfunc::huff4_merge::N_FACTORS,
+                            "huff4_merge",
+                        )
+                    } else if pipeline_name == "huff5_bit" {
+                        flat_from_res(
+                            rust_pyfunc::huff5_bit::compute_huff5_bit_full(date),
+                            rust_pyfunc::huff5_bit::N_FACTORS,
+                            "huff5_bit",
+                        )
+                    } else if pipeline_name == "huff6_forest" {
+                        flat_from_res(
+                            rust_pyfunc::huff6_forest::compute_huff6_forest_full(date),
+                            rust_pyfunc::huff6_forest::N_FACTORS,
+                            "huff6_forest",
+                        )
+                    } else if pipeline_name == "genedp_d14_ts_tv" {
+                        flat_from_res(
+                            rust_pyfunc::genedp_d14_ts_tv::compute_genedp_d14_ts_tv_full(date),
+                            rust_pyfunc::genedp_d14_ts_tv::N_FACTORS,
+                            "genedp_d14_ts_tv",
+                        )
+                    } else if pipeline_name == "genedp_d15_score_mat" {
+                        flat_from_res(
+                            rust_pyfunc::genedp_d15_score_mat::compute_genedp_d15_score_mat_full(date),
+                            rust_pyfunc::genedp_d15_score_mat::N_FACTORS,
+                            "genedp_d15_score_mat",
+                        )
+                    } else if pipeline_name == "genedp_d10_vol_print" {
+                        flat_from_res(
+                            rust_pyfunc::genedp_d10_vol_print::compute_genedp_d10_vol_print_full(date),
+                            rust_pyfunc::genedp_d10_vol_print::N_FACTORS,
+                            "genedp_d10_vol_print",
+                        )
+                    } else if pipeline_name == "genedp_d08_phylo_tree" {
+                        flat_from_res(
+                            rust_pyfunc::genedp_d08_phylo_tree::compute_genedp_d08_phylo_tree_full(date),
+                            rust_pyfunc::genedp_d08_phylo_tree::N_FACTORS,
+                            "genedp_d08_phylo_tree",
+                        )
+                    } else if pipeline_name == "genedp_d09_hgt" {
+                        flat_from_res(
+                            rust_pyfunc::genedp_d09_hgt::compute_genedp_d09_hgt_full(date),
+                            rust_pyfunc::genedp_d09_hgt::N_FACTORS,
+                            "genedp_d09_hgt",
+                        )
+                    } else if pipeline_name == "genedp_d07_msa" {
+                        flat_from_res(
+                            rust_pyfunc::genedp_d07_msa::compute_genedp_d07_msa_full(date),
+                            rust_pyfunc::genedp_d07_msa::N_FACTORS,
+                            "genedp_d07_msa",
+                        )
+                    } else if pipeline_name == "genedp_d13_assembly" {
+                        flat_from_res(
+                            rust_pyfunc::genedp_d13_assembly::compute_genedp_d13_assembly_full(date),
+                            rust_pyfunc::genedp_d13_assembly::N_FACTORS,
+                            "genedp_d13_assembly",
+                        )
+                    } else if pipeline_name == "genedp_d06_lead_lag" {
+                        flat_from_res(
+                            rust_pyfunc::genedp_d06_lead_lag::compute_genedp_d06_lead_lag_full(date),
+                            rust_pyfunc::genedp_d06_lead_lag::N_FACTORS,
+                            "genedp_d06_lead_lag",
+                        )
                     } else if let Some(series) = pipeline_name.strip_prefix("okay_") {
                         match rust_pyfunc::okay_database::dispatch_cross(series, date) {
                             Some((codes, vals)) => CrossOut::Flat(codes, vals),
