@@ -72,6 +72,11 @@ _LAZY_EXPORTS = {
     "load_super_factor_cdll": (".super_factor", "load_super_factor_cdll"),
     "screen_super_factors_from_context": (".super_factor", "screen_super_factors_from_context"),
     "materialize_super_recipes_from_store": (".super_factor", "materialize_super_recipes_from_store"),
+    "screen_super_v2_or_ext_from_context": (".super_factor_v2", "screen_super_v2_or_ext_from_context"),
+    "materialize_super_v2_recipes_from_store": (".super_factor_v2", "materialize_super_v2_recipes_from_store"),
+    "super_factor_v2": (".super_factor_v2", None),
+    "super_factor_a3": (".super_factor_a3", None),
+    "super_factor_hbs": (".super_factor_hbs", None),
 }
 
 _LAZY_MODULE_EXPORTS = {

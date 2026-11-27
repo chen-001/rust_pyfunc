@@ -114,6 +114,11 @@ def ptr_i32(a: np.ndarray | None):
 
 
 def _resolve_rust_pyfunc_shared_lib_path() -> str:
+    env_so = os.environ.get("BLACK_WHIRLWIND_SO", "").strip()
+    if env_so:
+        if not os.path.isfile(env_so):
+            raise FileNotFoundError(f"环境变量 BLACK_WHIRLWIND_SO 指向的文件不存在: {env_so}")
+        return env_so
     pkg_dir = os.path.dirname(os.path.abspath(__file__))
     candidates: list[str] = []
     for pat in ("rust_pyfunc*.so", "rust_pyfunc*.pyd", "rust_pyfunc*.dylib"):
@@ -125,7 +130,7 @@ def _resolve_rust_pyfunc_shared_lib_path() -> str:
 
 
 def load_super_factor_cdll(n_threads: int | None = None) -> ctypes.CDLL:
-    """加载并绑定 `rust_pyfunc` 内置的 14 个 `sf_*` 零拷贝 C-ABI 核函数。"""
+    """加载并绑定 `rust_pyfunc` 内置的 19 个 `sf_*` / `sf_v2_*` 零拷贝 C-ABI 核函数。"""
     global _CACHED_CDLL
     if _CACHED_CDLL is None:
         lib_path = _resolve_rust_pyfunc_shared_lib_path()
@@ -236,6 +241,47 @@ def load_super_factor_cdll(n_threads: int | None = None) -> ctypes.CDLL:
             f64_p, f64_p, f64_p, f64_p, f32_p, f32_p,
         ]
         lib.sf_eval_tail_v4_exact_backtest.restype = None
+
+        # ---- V2 扩展 93 面 + 左尾软排雷 + 多段代理扫描 C-ABI 核 ----
+        common_v2_scan_tail = [
+            sz, sz, sz, u8_p,
+            sz, sz, i32_v, i32_v, i32_v, i32_v, i32_v, sz,
+            i32_p, sz, u8_p, f32_p, f32_p,
+            i32_p, sz, u8_p, f32_p, f32_p,
+            i32_p, i32_p, i32_p, i32_p, sz, sz,
+            sz,
+            f32_p, f32_p, f32_p, f32_p,
+            i8_p, f32_p, f32_p,
+            i8_p, f32_p, f32_p,
+            u16_p, u16_p,
+        ]
+        lib.sf_v2_scan_batch_b0_50faces_dual_g5g1.argtypes = [u16_p, u16_p] + common_v2_scan_tail
+        lib.sf_v2_scan_batch_b0_50faces_dual_g5g1.restype = i32_v
+
+        lib.sf_v2_scan_batch_new43_dual_g5g1.argtypes = [u16_p, u16_p, i8_p] + common_v2_scan_tail
+        lib.sf_v2_scan_batch_new43_dual_g5g1.restype = i32_v
+
+        lib.sf_v2_materialize_new43_faces.argtypes = [
+            u16_p, u16_p, sz, sz, sz, i8_p, u8_p,
+            i32_p, sz, i32_p, sz, i32_v, f32_p,
+        ]
+        lib.sf_v2_materialize_new43_faces.restype = i32_v
+
+        lib.sf_v2_apply_asym_bot16_inplace.argtypes = [f32_p, sz, sz]
+        lib.sf_v2_apply_asym_bot16_inplace.restype = i32_v
+
+        lib.sf_v2_exhaustive_helper_scan_multi5.argtypes = [
+            f32_p, sz, sz, sz,
+            i8_p, f32_p, f32_p, sz,
+            i8_p, u8_p, i32_p, sz,
+            f32_p, f32_p, f64_v,
+            f32_p, sz,
+            f64_v, f64_v, f64_v,
+            f64_v, f64_v, f64_v, i32_v, i32_v,
+            f64_v, f64_v,
+            sz, i32_p, f32_p,
+        ]
+        lib.sf_v2_exhaustive_helper_scan_multi5.restype = sz
 
         _CACHED_CDLL = lib
 

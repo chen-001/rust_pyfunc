@@ -6,6 +6,7 @@
 
 pub mod kernels;
 pub mod store_direct;
+pub mod v2_kernels;
 
 use rayon::prelude::*;
 use std::sync::OnceLock;
