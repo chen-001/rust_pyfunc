@@ -4532,13 +4532,22 @@ fn run_multiprocess_cross_section(
     let start = std::time::Instant::now();
 
     py.allow_threads(|| -> PyResult<()> {
-        // 任务队列：
-        // 1) 前段按连续 16 个交易日成块（天数不足时自适应回退至 8/4），块内反转成时间升序让昨天=上一轮今天，
-        //    最大化命中 worker 进程内跨日滚动缓存（单日前置命中率 15/16 = 93.75%，5日前置命中率 >80%）；
-        // 2) 块间按 n_workers 个年代分层交错轮询派发（如 2026 与 2024/2022/2020/2018/2016 并行），
-        //    避免 8 个进程全部拥堵在同一块物理 NVMe 分区（如 nvme0n1）而让另一块高速 NVMe（nvme3n1）空转；
-        // 3) 尾段最后 min(total, n_workers * 4) 天拆成单日块精细窃取，彻底消除长尾空转。
-        let (task_tx, task_rx) = crossbeam::channel::unbounded::<Vec<i64>>();
+        // 任务队列（每 worker 专属年代车道 + 尾段精细窃取）：
+        // 1) 把 pending[..bulk_end] 按年代均分为 n_workers 条专属车道（0 号最新年代 2026，末号最早年代 2015~2016），
+        //    每条车道内部整体反转为时间升序后按 chunk_sz(16/8/4) 切块：
+        //    - 各 worker 优先专跑自己车道，全流程稳定跨盘均衡（避免共享 FIFO 首轮后快 worker 扎堆 2025/2026 挤爆 nvme0n1 而让 nvme3n1 空转）；
+        //    - 同一车道内相邻块严格时间连续，跨日滚动缓存命中率由 93.75% 进一步提升至 ~99.5%；
+        // 2) 某条车道跑空后按「早年代优先（nvme3n1）→ 晚年代最后（nvme0n1）」向其余未空车道窃取整块，
+        //    最后从 tail_rx 窃取单日精细尾段，消除收尾长尾。
+        let n_lanes = n_workers.max(1);
+        let mut lane_txs = Vec::with_capacity(n_lanes);
+        let mut lane_rxs = Vec::with_capacity(n_lanes);
+        for _ in 0..n_lanes {
+            let (tx, rx) = crossbeam::channel::unbounded::<Vec<i64>>();
+            lane_txs.push(tx);
+            lane_rxs.push(rx);
+        }
+        let (tail_tx, tail_rx) = crossbeam::channel::unbounded::<Vec<i64>>();
         let fine_tail = (n_workers * 4).min(pending.len());
         let bulk_end = pending.len().saturating_sub(fine_tail);
         let chunk_sz = if bulk_end >= n_workers.saturating_mul(16).max(16) {
@@ -4548,38 +4557,26 @@ fn run_multiprocess_cross_section(
         } else {
             4usize
         };
-        let bulk_chunks: Vec<Vec<i64>> = pending[..bulk_end]
-            .chunks(chunk_sz)
-            .map(|chunk| {
-                let mut asc_chunk = chunk.to_vec();
-                asc_chunk.reverse();
-                asc_chunk
-            })
-            .collect();
-        let n_chunks = bulk_chunks.len();
-        if n_chunks > 0 {
-            let n_lanes = n_workers.max(1).min(n_chunks);
-            let mut lanes: Vec<std::ops::Range<usize>> = Vec::with_capacity(n_lanes);
+        if bulk_end > 0 {
             let mut cur = 0usize;
             for lane in 0..n_lanes {
-                let len = n_chunks / n_lanes + usize::from(lane < (n_chunks % n_lanes));
-                lanes.push(cur..cur + len);
-                cur += len;
-            }
-            let max_lane_len = lanes.iter().map(|r| r.len()).max().unwrap_or(0);
-            for step in 0..max_lane_len {
-                for r in &lanes {
-                    let idx = r.start + step;
-                    if idx < r.end {
-                        let _ = task_tx.send(bulk_chunks[idx].clone());
+                let len = bulk_end / n_lanes + usize::from(lane < (bulk_end % n_lanes));
+                if len > 0 {
+                    let mut lane_dates = pending[cur..cur + len].to_vec();
+                    lane_dates.reverse(); // 整条车道严格时间升序，跨块无缝命中昨日缓存
+                    for chunk in lane_dates.chunks(chunk_sz) {
+                        let _ = lane_txs[lane].send(chunk.to_vec());
                     }
                 }
+                cur += len;
             }
         }
-        for &d in &pending[bulk_end..] {
-            let _ = task_tx.send(vec![d]);
+        for &d in pending[bulk_end..].iter().rev() {
+            let _ = tail_tx.send(vec![d]);
         }
-        drop(task_tx);
+        drop(lane_txs);
+        drop(tail_tx);
+        let lane_rxs = std::sync::Arc::new(lane_rxs);
 
         // 受控写池：switch_moment 严格守 2 线程预算，其余超宽横截面用 8 线程加速大矩阵分块转置
         let writer_threads = if pipeline_name == "switch_moment" {
@@ -4617,7 +4614,8 @@ fn run_multiprocess_cross_section(
         // spawn n_workers 个 worker 管理线程
         let mut handles = Vec::with_capacity(n_workers);
         for worker_idx in 0..n_workers {
-            let task_rx = task_rx.clone();
+            let lane_rxs = lane_rxs.clone();
+            let tail_rx = tail_rx.clone();
             let shared_writer = shared_writer.clone();
             let params = params.clone();
             let oo_params = oo_params.clone();
@@ -4639,7 +4637,8 @@ fn run_multiprocess_cross_section(
                     worker_idx,
                     threads_per_worker,
                     n_workers,
-                    task_rx,
+                    lane_rxs,
+                    tail_rx,
                     shared_writer,
                     &params,
                     &oo_params,
@@ -4694,7 +4693,8 @@ fn run_single_cross_section_worker(
     worker_idx: usize,
     threads_per_worker: usize,
     _n_workers: usize,
-    task_rx: crossbeam::channel::Receiver<Vec<i64>>,
+    lane_rxs: std::sync::Arc<Vec<crossbeam::channel::Receiver<Vec<i64>>>>,
+    tail_rx: crossbeam::channel::Receiver<Vec<i64>>,
     shared_writer: std::sync::Arc<Mutex<CrossSectionSharedWriter>>,
     params: &Hm90Params,
     oo_params: &ObservableOrderParams,
@@ -4768,11 +4768,26 @@ fn run_single_cross_section_worker(
 
         // 内层循环：流水线化「派发下一日 → 写盘上一日」，使父进程矩阵转置与子进程 50 核计算完全重叠
         let mut local_dates: std::collections::VecDeque<i64> = std::collections::VecDeque::new();
+        let own_lane = worker_idx % lane_rxs.len().max(1);
         let mut next_date = |local: &mut std::collections::VecDeque<i64>| -> Option<i64> {
             if let Some(d) = local.pop_front() {
                 return Some(d);
             }
-            if let Ok(chunk) = task_rx.recv() {
+            if let Ok(chunk) = lane_rxs[own_lane].try_recv() {
+                local.extend(chunk);
+                return local.pop_front();
+            }
+            // 本车道耗尽后，按早年代优先（nvme3n1）→ 晚年代最后（nvme0n1）窃取其余车道
+            for lane in (0..lane_rxs.len()).rev() {
+                if lane == own_lane {
+                    continue;
+                }
+                if let Ok(chunk) = lane_rxs[lane].try_recv() {
+                    local.extend(chunk);
+                    return local.pop_front();
+                }
+            }
+            if let Ok(chunk) = tail_rx.try_recv() {
                 local.extend(chunk);
                 return local.pop_front();
             }

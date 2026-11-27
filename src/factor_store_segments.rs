@@ -960,6 +960,48 @@ impl Drop for DirectSegmentWriter {
     }
 }
 
+fn flush_chunk_progress(
+    out: &mut std::io::BufWriter<File>,
+    profile: StorageProfile,
+    synced_from: &mut u64,
+    cur_off: u64,
+    unsynced: &mut usize,
+) -> Result<(), String> {
+    let threshold = if profile.network {
+        1024 * 1024 * 1024
+    } else {
+        512 * 1024 * 1024
+    };
+    if *unsynced < threshold {
+        return Ok(());
+    }
+    out.flush().map_err(|e| e.to_string())?;
+    if profile.network {
+        // 网络盘（NAS/NFS）：每 1 GiB 落盘确认一次，防止大段提交触发软挂载超时
+        crate::storage_policy::sync_file(out.get_ref(), "直接段")?;
+    } else {
+        // 本地盘（NVMe/HDD，含 Btrfs）：仅发起非阻塞异步回写，避免每 1 GiB 触发全局事务 fsync（实测 Btrfs 单次 12~54s）；
+        // 最终持久化仍由段尾唯一一次 sync_file + publish 严格保证（未发布的 .tmp 崩溃后本就作废）。
+        #[cfg(target_os = "linux")]
+        {
+            let len = cur_off.saturating_sub(*synced_from);
+            if len > 0 {
+                unsafe {
+                    libc::sync_file_range(
+                        out.get_ref().as_raw_fd(),
+                        *synced_from as i64,
+                        len as i64,
+                        libc::SYNC_FILE_RANGE_WRITE,
+                    );
+                }
+            }
+        }
+    }
+    *synced_from = cur_off;
+    *unsynced = 0;
+    Ok(())
+}
+
 fn write_segment(path: &Path, rows: &[(u32, u32)], columns: &[Vec<f32>]) -> Result<(), String> {
     for c in columns {
         if c.len() != rows.len() {
@@ -1019,6 +1061,7 @@ fn write_segment(path: &Path, rows: &[(u32, u32)], columns: &[Vec<f32>]) -> Resu
         .map_err(|e| e.to_string())?;
     let mut out = std::io::BufWriter::with_capacity(8 * 1024 * 1024, file);
     let mut off = data_start;
+    let mut synced_from = data_start;
     let mut unsynced = 0usize;
 
     if enable_compress {
@@ -1062,11 +1105,7 @@ fn write_segment(path: &Path, rows: &[(u32, u32)], columns: &[Vec<f32>]) -> Resu
                 header[ix_pos..ix_pos + 8].copy_from_slice(&off.to_le_bytes());
                 header[ix_pos + 8..ix_pos + 16].copy_from_slice(&written_len.to_le_bytes());
                 off = off.checked_add(written_len).ok_or("直接段文件长度溢出")?;
-                if unsynced >= 1024 * 1024 * 1024 {
-                    out.flush().map_err(|e| e.to_string())?;
-                    crate::storage_policy::sync_file(out.get_ref(), "直接段")?;
-                    unsynced = 0;
-                }
+                flush_chunk_progress(&mut out, profile, &mut synced_from, off, &mut unsynced)?;
             }
         }
     } else {
@@ -1074,6 +1113,7 @@ fn write_segment(path: &Path, rows: &[(u32, u32)], columns: &[Vec<f32>]) -> Resu
             let ix_pos = 32 + global_col * 16;
             header[ix_pos..ix_pos + 8].copy_from_slice(&off.to_le_bytes());
             header[ix_pos + 8..ix_pos + 16].copy_from_slice(&raw_col_len.to_le_bytes());
+            let mut write_off = off;
             off = off.checked_add(raw_col_len).ok_or("直接段文件长度溢出")?;
             #[cfg(target_endian = "little")]
             {
@@ -1081,12 +1121,9 @@ fn write_segment(path: &Path, rows: &[(u32, u32)], columns: &[Vec<f32>]) -> Resu
                     unsafe { std::slice::from_raw_parts(c.as_ptr().cast::<u8>(), c.len() * 4) };
                 for chunk in bytes.chunks(64 * 1024 * 1024) {
                     out.write_all(chunk).map_err(|e| e.to_string())?;
+                    write_off += chunk.len() as u64;
                     unsynced += chunk.len();
-                    if unsynced >= 1024 * 1024 * 1024 {
-                        out.flush().map_err(|e| e.to_string())?;
-                        crate::storage_policy::sync_file(out.get_ref(), "直接段")?;
-                        unsynced = 0;
-                    }
+                    flush_chunk_progress(&mut out, profile, &mut synced_from, write_off, &mut unsynced)?;
                 }
             }
             #[cfg(target_endian = "big")]
@@ -1104,7 +1141,15 @@ fn write_segment(path: &Path, rows: &[(u32, u32)], columns: &[Vec<f32>]) -> Resu
     file.write_all(&header)
         .and_then(|_| file.write_all(&ro))
         .map_err(|e| e.to_string())?;
-    crate::storage_policy::sync_file(&file, "直接段")
+    crate::storage_policy::sync_file(&file, "直接段")?;
+    // 本地盘已完成落盘确认后释放段文件页缓存，避免多段累计撑高计算区文件缓存
+    #[cfg(target_os = "linux")]
+    if !profile.network {
+        unsafe {
+            libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
