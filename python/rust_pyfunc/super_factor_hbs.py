@@ -2794,7 +2794,7 @@ def prepare_hbs_virtuals_for_b0(
     *,
     log_fn: Callable[[str], None] | None = None,
 ) -> dict:
-    """在原版 50 视角黑旋风空间（super_v2=False, super_hbs=True）上执行 Stage 1 熔炼与 50-face 扩展。"""
+    """在原版 50 视角黑旋风空间（super_v2=False, super_hbs_experimental=True）上执行 Stage 1 熔炼与 50-face 扩展。"""
     global _ACTIVE_LOG_FN
     prev_log = _ACTIVE_LOG_FN
     _ACTIVE_LOG_FN = log_fn

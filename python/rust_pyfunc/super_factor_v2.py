@@ -4,8 +4,8 @@
   - `super_v2`  : 极简黑旋风 V2（93 视角四轨 [FixedCal/TurnEq/DynTs/IndSW1] + EWMA50 抗衰打分
                   + EWGuard 近期相关性防御 + 原版 1.0/0.5 离散权 + 单团降序简单三趟挑团
                   + AsymBot16 左尾 1.6 次方软排雷 + Turn3B50 换手三档融合）；
-  - `super_a3`  : 方案 A3 逐团前 20% 硬漏斗局部补强（不改后 80% 骨架，仅用该团专属困难期补强重排头部 20%）；
-  - `super_hbs` : 二阶段伴星升格虚拟单因子（18 周带隔离带均匀分块采样 + 穿透血缘计数）。
+  - `super_a3_experimental`  : 方案 A3 逐团前 20% 硬漏斗局部补强（不改后 80% 骨架，仅用该团专属困难期补强重排头部 20%）；
+  - `super_hbs_experimental` : 二阶段伴星升格虚拟单因子（18 周带隔离带均匀分块采样 + 穿透血缘计数）。
 
 当三个开关全部为 False 时，由 `super_factor.py` 原版路径执行，与历史版本 100% 保持一致。
 """
@@ -2347,8 +2347,8 @@ def _build_recipes_list(
     raw_names: list[str],
     *,
     super_v2: bool,
-    super_a3: bool,
-    super_hbs: bool,
+    super_a3_experimental: bool,
+    super_hbs_experimental: bool,
     use_markowitz: bool = False,
     use_portfolio_opt: bool = False,
     lineage_mgr=None,
@@ -2357,14 +2357,14 @@ def _build_recipes_list(
     roles: list[str] | None = None,
 ) -> list[dict]:
     post_tf: list[str] = []
-    if super_hbs and lineage_mgr is not None and lineage_mgr.n_virt > 0:
+    if super_hbs_experimental and lineage_mgr is not None and lineage_mgr.n_virt > 0:
         post_tf.append(f"HBS_Virtual({lineage_mgr.lineage_mode})")
     if super_v2:
         post_tf.append("W5_Markowitz" if use_markowitz else "OrigWeight_1_0.5")
         if use_portfolio_opt:
             post_tf.append("O3_PortfolioOpt_2Opt")
         post_tf.extend(["AsymBot16(p=1.6)", "Turn3B50"])
-    if super_a3 and a3_rescues is not None and a3_cfg is not None:
+    if super_a3_experimental and a3_rescues is not None and a3_cfg is not None:
         post_tf.append(f"A3_HardFunnel({a3_cfg.funnel_top_pct:.2f},{a3_cfg.pre_neu_basis})")
 
     default_role = (
@@ -2386,7 +2386,7 @@ def _build_recipes_list(
             "post_transforms": list(post_tf),
             "members": m_recs,
         }
-        if super_a3 and a3_rescues is not None and a3_cfg is not None:
+        if super_a3_experimental and a3_rescues is not None and a3_cfg is not None:
             item["a3_top_pct"] = float(a3_cfg.funnel_top_pct)
             item["a3_pre_neu_basis"] = str(a3_cfg.pre_neu_basis)
             item["a3_rescue_members"] = [
@@ -2398,7 +2398,7 @@ def _build_recipes_list(
 
 
 # ==============================================================================
-# 4. 统一四开关生产筛选 + 物化引擎（覆盖 super_v2 / super_v2_full / super_a3 / super_hbs 任意组合）
+# 4. 统一四开关生产筛选 + 物化引擎（覆盖 super_v2 / super_v2_full / super_a3_experimental / super_hbs_experimental 任意组合）
 # ==============================================================================
 def screen_super_v2_or_ext_from_context(
     ctx: dict,
@@ -2414,8 +2414,8 @@ def screen_super_v2_or_ext_from_context(
     style_vars_dir: str = "/ssd_data/data/vars",
     super_v2: bool = False,
     super_v2_full: bool = False,
-    super_a3: bool = False,
-    super_hbs: bool = False,
+    super_a3_experimental: bool = False,
+    super_hbs_experimental: bool = False,
     super_v2_markowitz: bool | None = None,
     super_v2_portfolio_opt: bool | None = None,
     super_v2_do_2opt: bool = True,
@@ -2426,7 +2426,7 @@ def screen_super_v2_or_ext_from_context(
     batch_size: int = 800,
     log_fn: Callable[[str], None] | None = None,
 ) -> dict:
-    """四开关黑旋风统一筛选+物化入口（支持 super_v2 / super_v2_full / super_a3 / super_hbs 任意组合）。"""
+    """四开关黑旋风统一筛选+物化入口（支持 super_v2 / super_v2_full / super_a3_experimental / super_hbs_experimental 任意组合）。"""
     from .super_factor_a3 import A3FunnelConfig, enhance_squads_with_a3
     from .super_factor_hbs import (
         HBSVirtualConfig,
@@ -2470,7 +2470,7 @@ def screen_super_v2_or_ext_from_context(
 
     _log(
         f"[黑旋风增强引擎启动] ver={disp}, n_raw={n_raw:,}, gaps={gap_list}, "
-        f"super_v2={super_v2}, super_a3={super_a3}, super_hbs={super_hbs}, threads={n_threads}",
+        f"super_v2={super_v2}, super_a3_experimental={super_a3_experimental}, super_hbs_experimental={super_hbs_experimental}, threads={n_threads}",
         log_fn,
     )
 
@@ -2479,9 +2479,9 @@ def screen_super_v2_or_ext_from_context(
         ctx_work["dates"], ctx_work["stocks"], ctx_work["tradable"], style_vars_dir
     ) if super_v2 else None
 
-    do_g5_c2 = bool(super_v2 or super_a3 or super_hbs)
+    do_g5_c2 = bool(super_v2 or super_a3_experimental or super_hbs_experimental)
     do_g1_10 = bool(need_gap1)
-    do_g1_c2 = bool(need_gap1 and (super_v2 or super_a3))
+    do_g1_c2 = bool(need_gap1 and (super_v2 or super_a3_experimental))
 
     store_handle = lib.sf_open_direct_store(
         store_dir.encode("utf-8"),
@@ -2622,13 +2622,13 @@ def screen_super_v2_or_ext_from_context(
         provider_linear = StreamingHybridFaceProvider(u16_bank, lib, ind_mat, n_raw, asym_bot16=False)
 
         a3_cfg = A3FunnelConfig(
-            enabled=bool(super_a3),
+            enabled=bool(super_a3_experimental),
             funnel_top_pct=float(a3_top_pct),
             pre_neu_basis=str(a3_pre_neu),
             rescue_face_scope="v2_93" if super_v2 else "b0_50",
         )
         hbs_cfg = HBSVirtualConfig(
-            enabled=bool(super_hbs),
+            enabled=bool(super_hbs_experimental),
             lineage_mode=str(hbs_lineage_mode),
             track_cands_core=int(hbs_track_cands),
             allow_virtuals_in_b1_tracks=bool(super_v2),
@@ -2643,8 +2643,8 @@ def screen_super_v2_or_ext_from_context(
             ic_c2_g = ic5_c2 if g == 5 else ic1_c2
             vd_g = vd5 if g == 5 else vd1
             ir_sqrt_g = math.sqrt(50.0 if g == 5 else 250.0)
-            use_hbs_g = bool(super_hbs and g == 5)
-            if super_hbs and g != 5:
+            use_hbs_g = bool(super_hbs_experimental and g == 5)
+            if super_hbs_experimental and g != 5:
                 _log(f"  [gap={g}] 伴星虚拟单因子按 18 周频设计，gap=1 自动仅用原生视角", log_fn)
 
             # ---- 分支 A: 极简 V2（含可选 HBS 与 A3） ----
@@ -2762,7 +2762,7 @@ def screen_super_v2_or_ext_from_context(
 
                     raw_kp1 = materialize_squads_full(lib, ctx_work, prov_asym, bkt_t3, sel_g, use_turn3_b50=True)
                     a3_rescues = None
-                    if super_a3 and icc2_w is not None:
+                    if super_a3_experimental and icc2_w is not None:
                         raw_kp1, a3_rescues, a3_audit = enhance_squads_with_a3(
                             lib, ctx_work, prov_work, raw_kp1, sel_g,
                             ic10_w, icc2_w, fpi8_w, fpsc_w, vd_w, n_raw, a3_cfg,
@@ -2771,8 +2771,8 @@ def screen_super_v2_or_ext_from_context(
                         gate_g["a3_funnel_audit"] = a3_audit
 
                     recs_g = _build_recipes_list(
-                        sel_g, raw_names, super_v2=True, super_a3=bool(a3_rescues is not None),
-                        super_hbs=bool(lineage_mgr is not None),
+                        sel_g, raw_names, super_v2=True, super_a3_experimental=bool(a3_rescues is not None),
+                        super_hbs_experimental=bool(lineage_mgr is not None),
                         use_markowitz=use_w5, use_portfolio_opt=use_o3,
                         lineage_mgr=lineage_mgr, a3_rescues=a3_rescues, a3_cfg=a3_cfg,
                     )
@@ -2859,7 +2859,7 @@ def screen_super_v2_or_ext_from_context(
                         raw_kp1 = materialize_squads_full(lib, ctx_work, provider_linear, None, sel_g, use_turn3_b50=False)
 
                     a3_rescues = None
-                    if super_a3 and icc2_w is not None:
+                    if super_a3_experimental and icc2_w is not None:
                         raw_kp1, a3_rescues, a3_audit = enhance_squads_with_a3(
                             lib, ctx_work, provider_linear, raw_kp1, sel_g,
                             ic10_w, icc2_w, fpi8_w, fpsc_w, vd_w, n_raw, a3_cfg,
@@ -2868,8 +2868,8 @@ def screen_super_v2_or_ext_from_context(
                         summ_g["a3_funnel_audit"] = a3_audit
 
                     recs_g = _build_recipes_list(
-                        sel_g, raw_names, super_v2=False, super_a3=bool(a3_rescues is not None),
-                        super_hbs=bool(lineage_mgr is not None), lineage_mgr=lineage_mgr,
+                        sel_g, raw_names, super_v2=False, super_a3_experimental=bool(a3_rescues is not None),
+                        super_hbs_experimental=bool(lineage_mgr is not None), lineage_mgr=lineage_mgr,
                         a3_rescues=a3_rescues, a3_cfg=a3_cfg, roles=roles_g,
                     )
                     sel_names, base_names, desc_map = format_v2_names_and_descriptions(recs_g, g_tag)
@@ -2898,8 +2898,8 @@ def screen_super_v2_or_ext_from_context(
             "super_v2_full": bool(use_w5 and use_o3),
             "super_v2_markowitz": bool(use_w5),
             "super_v2_portfolio_opt": bool(use_o3),
-            "super_a3": bool(super_a3),
-            "super_hbs": bool(super_hbs),
+            "super_a3_experimental": bool(super_a3_experimental),
+            "super_hbs_experimental": bool(super_hbs_experimental),
             "n_raw_factors": n_raw,
             "n_derived_cols": m_tot,
             "elapsed_sec": round(time.perf_counter() - t_all, 2),

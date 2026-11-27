@@ -8,7 +8,7 @@
       2. 在全库中搜寻困难周内 ColdV2 与 10-Barra 双口径同向有效且全时段 IR < 3.0 的专属补强因子；
       3. 严格排除主团自身原始因子（若含伴星虚拟单因子则穿透排除其全部底层原始因子）；
       4. 跨团全局补强原始因子复用上限 <= 3，并与主团截面相关 <= 0.30、补强成员间相关 <= 0.45；
-  - 兼容原版 50 视角（super_v2=False）、V2 双块 93 视角（super_v2=True）以及伴星虚拟扩展布局（super_hbs=True）。
+  - 兼容原版 50 视角（super_v2=False）、V2 双块 93 视角（super_v2=True）以及伴星虚拟扩展布局（super_hbs_experimental=True）。
 """
 from __future__ import annotations
 
