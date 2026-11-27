@@ -522,8 +522,8 @@ fn compute_one_stream_all_stocks(
     wi: usize,
     si: usize,
     spec: StreamSpec,
-    today_days: &[Option<StockDayPrepared>],
-    yest_days: Option<&[Option<StockDayPrepared>]>, // 若为 None 表示正在计算昨日自身的单日横向特征（用于跨日差 d1_*）
+    today_days: &[Option<&StockDayPrepared>],
+    yest_days: Option<&[Option<&StockDayPrepared>]>, // 若为 None 表示正在计算昨日自身的单日横向特征（用于跨日差 d1_*）
     ind: &[i32],
     cap_tier: &[i32],
     cap_pct: &[f64],
@@ -544,7 +544,7 @@ fn compute_one_stream_all_stocks(
             streams.push(None);
             continue;
         }
-        if let Some(ref d) = today_days[i] {
+        if let Some(d) = today_days[i] {
             let es = &d.wins[wi].streams[si];
             let ok = es.active_cnt >= min_act;
             active_mask[i] = ok;
@@ -605,7 +605,7 @@ fn compute_one_stream_all_stocks(
 
         let mut yest_es_opt: Option<&EncodedStream> = None;
         if let Some(yd_slice) = yest_days {
-            if let Some(Some(ref yd)) = yd_slice.get(i) {
+            if let Some(Some(yd)) = yd_slice.get(i) {
                 let ey = &yd.wins[wi].streams[si];
                 if ey.active_cnt >= min_act {
                     yest_es_opt = Some(ey);
@@ -1015,7 +1015,7 @@ fn compute_one_stream_all_stocks(
         };
 
         // 7. 逐格扫描外源基因岛（昨日仅需 m1_bars 和 m1_turn）
-        let day_win = &today_days[i].as_ref().unwrap().wins[wi];
+        let day_win = &today_days[i].unwrap().wins[wi];
         let bs = if !spec.is_vol_clock {
             &day_win.time_bars[spec.grain_idx]
         } else {
@@ -1499,8 +1499,8 @@ fn pearson_f64(a: &[f64], b: &[f64]) -> f32 {
 #[allow(clippy::too_many_arguments)]
 fn compute_naive_and_synth_win(
     wi: usize,
-    today_days: &[Option<StockDayPrepared>],
-    yest_days: &[Option<StockDayPrepared>],
+    today_days: &[Option<&StockDayPrepared>],
+    yest_days: &[Option<&StockDayPrepared>],
     ind: &[i32],
     win_mat: &mut [f32], // shape: [n_stocks, PER_WIN]
     isl_volsig_masks: &[Vec<bool>],
@@ -1522,7 +1522,7 @@ fn compute_naive_and_synth_win(
             if !(1..=31).contains(&g) {
                 continue;
             }
-            if let Some(ref d) = today_days[i] {
+            if let Some(d) = today_days[i] {
                 let tb = &d.wins[wi].time_bars[gi];
                 if d.wins[wi].total_turn > 0.0 {
                     let inv = 1.0 / d.wins[wi].total_turn;
@@ -1570,7 +1570,7 @@ fn compute_naive_and_synth_win(
                 }
                 for k_s in 0..m_stk {
                     let i = c_start + k_s;
-                    if let Some(ref d) = today_days[i] {
+                    if let Some(d) = today_days[i] {
                         if d.wins[wi].total_turn > 0.0 {
                             let tb = &d.wins[wi].time_bars[gi];
                             for t in 0..l {
@@ -1600,9 +1600,9 @@ fn compute_naive_and_synth_win(
 
         win_mat.par_chunks_mut(PER_WIN).enumerate().for_each(|(i, row)| {
             let slot = extra_off + gi * 3;
-            if let Some(ref td) = today_days[i] {
+            if let Some(td) = today_days[i] {
                 let tb = &td.wins[wi].time_bars[gi];
-                if let Some(ref yd) = yest_days[i] {
+                if let Some(yd) = yest_days[i] {
                     let yb = &yd.wins[wi].time_bars[gi];
                     row[slot] = pearson_f64(&tb.turn, &yb.turn);
                 }
@@ -1677,8 +1677,8 @@ fn compute_naive_and_synth_win(
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_all_factors(
     codes: &[String],
-    today_days: &[Option<StockDayPrepared>],
-    yest_days: &[Option<StockDayPrepared>],
+    today_days: &[Option<&StockDayPrepared>],
+    yest_days: &[Option<&StockDayPrepared>],
     ind: &[i32],
     prev_mv: &[f64],
     prev_turn: &[f64],
@@ -1694,14 +1694,14 @@ pub fn assemble_all_factors(
     let cap_tier = cap_tiers_3(&cap_pct);
     let full_tr_cnts: Vec<f64> = today_days
         .iter()
-        .map(|d| d.as_ref().map(|x| x.full_day_trades).unwrap_or(f64::NAN))
+        .map(|d| d.map(|x| x.full_day_trades).unwrap_or(f64::NAN))
         .collect();
     let (liq_dec, _) = deciles_f64(&full_tr_cnts);
 
     // 昨日同口径流动性分位（供 d1_* 昨日横向基准用）
     let yest_tr_cnts: Vec<f64> = yest_days
         .iter()
-        .map(|d| d.as_ref().map(|x| x.full_day_trades).unwrap_or(f64::NAN))
+        .map(|d| d.map(|x| x.full_day_trades).unwrap_or(f64::NAN))
         .collect();
     let (_, yest_liq_pct) = deciles_f64(&yest_tr_cnts);
 

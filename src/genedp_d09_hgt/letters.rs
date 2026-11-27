@@ -205,6 +205,14 @@ impl BarKeep {
             big_turn: Vec::new(),
         }
     }
+    /// 释放仅当日用到的 5 个辅助量价字段（归还堆内存），瘦身为与 `turn_only` 逐位一致的昨日形态。
+    pub fn strip_to_turn_only(&mut self) {
+        self.buy_turn = Vec::new();
+        self.sell_turn = Vec::new();
+        self.ret = Vec::new();
+        self.amp = Vec::new();
+        self.big_turn = Vec::new();
+    }
 }
 
 /// 线程局部预处理缓冲（单线程跨股票 100% 复用，消除百万次堆分配与 page fault）
@@ -251,6 +259,18 @@ pub struct StockDayPrepared {
     pub wins: [WinPrepared; 3],
     pub full_day_turn: f64,
     pub full_day_trades: f64,
+}
+
+impl StockDayPrepared {
+    /// 原地释放仅当日计算所需的 5 个时间钟辅助字段，瘦身为与 `prepare_stock_day(..., false, ...)`
+    /// 100% 逐位一致的昨日复用结构，供进程内 1 日滚动缓存复用。
+    pub fn strip_to_yest_only(&mut self) {
+        for w in &mut self.wins {
+            for tb in &mut w.time_bars {
+                tb.strip_to_turn_only();
+            }
+        }
+    }
 }
 
 #[inline]

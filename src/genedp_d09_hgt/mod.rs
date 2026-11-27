@@ -24,9 +24,43 @@ use pyo3::prelude::*;
 use rayon::prelude::*;
 use reader::{read_market_fast_inner, read_trade_fast_inner};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const N_FACTORS: usize = factors::N_FACTORS;
 const _: () = assert!(N_FACTORS == 22_608);
+
+type DayCacheKey = (String, u64, i64);
+/// 单日瘦身缓存：`code -> (cached_with_cxl, Option<StockDayPrepared>)`，仅保留昨日复用所需的瘦身字段。
+type DayPrepMap = HashMap<String, (bool, Option<StockDayPrepared>)>;
+
+/// 进程内有界 1 日滚动缓存（严格最多保留 1 天；配合 pipeline 升序成块派发使连续交易日零读盘、零重算命中 `prev_date`）。
+fn prev_day_cache() -> &'static Mutex<Option<(DayCacheKey, Arc<DayPrepMap>)>> {
+    static CACHE: OnceLock<Mutex<Option<(DayCacheKey, Arc<DayPrepMap>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn get_cached_day(root: &str, wl_hash: u64, date: i64) -> Option<Arc<DayPrepMap>> {
+    if crate::genedp_common::day_cache_disabled() {
+        return None;
+    }
+    let guard = prev_day_cache().lock().ok()?;
+    match guard.as_ref() {
+        Some(((r, h, d), map)) if *h == wl_hash && *d == date && r == root => Some(Arc::clone(map)),
+        _ => None,
+    }
+}
+
+fn put_cached_day(key: DayCacheKey, map: Arc<DayPrepMap>) {
+    if crate::genedp_common::day_cache_disabled() {
+        return;
+    }
+    let old = if let Ok(mut guard) = prev_day_cache().lock() {
+        guard.replace((key, map))
+    } else {
+        None
+    };
+    drop(old);
+}
 
 /// 返回全部 22,608 个基因水平转移因子列名（顺序与沙箱 100% 一致）。
 pub fn genedp_d09_hgt_names() -> Vec<String> {
@@ -104,7 +138,7 @@ pub fn compute_genedp_d09_hgt_full(date: i64) -> std::io::Result<(Vec<String>, V
 
     let root = crate::genedp_common::level2_root_string();
     let sym_map = crate::data_paths::basic_info_path("symbol_map.csv");
-    let (codes, _, _) =
+    let (codes, _, wl_hash) =
         crate::genedp_common::stock_codes_whitelisted(&root, &sym_map, date, "transaction")
             .map_err(crate::genedp_common::invalid)?;
     if codes.is_empty() {
@@ -112,6 +146,14 @@ pub fn compute_genedp_d09_hgt_full(date: i64) -> std::io::Result<(Vec<String>, V
             "日期 {date} 在白名单下匹配到 0 只股票"
         )));
     }
+
+    let cache_disabled = crate::genedp_common::day_cache_disabled();
+    let prev_cache: Option<Arc<DayPrepMap>> = if cache_disabled {
+        None
+    } else {
+        get_cached_day(&root, wl_hash, prev_date)
+    };
+    let prev_cache_ref: Option<&DayPrepMap> = prev_cache.as_deref();
 
     // 行业（当日）与前一日市值/换手率（严格只用 prev_date 做先验分层，零前视泄露）
     let ind_f64 = read_vars_h5_row("SzBa", "industry", date, &codes)?;
@@ -151,66 +193,117 @@ pub fn compute_genedp_d09_hgt_full(date: i64) -> std::io::Result<(Vec<String>, V
         order[top_big..].sort_unstable();
     }
 
-    // 并行读取当日与前一日全市场 Level2 逐笔（含撤单）+ 盘口并构建 32 条行为序列流：
-    // 逐日读完立即编码并 drop 释放缓冲，昨日仅保留 turn 1 字段以压缩峰值内存。
+    // 并行读取当日（以及未命中昨日缓存的股票的 prev_date）Level2 逐笔（含撤单）+ 盘口并构建 32 条行为序列流：
+    // 命中昨日缓存且撤单门控一致（cached_with_cxl == need_cxl）时跳过 prev_date 读盘与编码并零拷贝借用；
+    // 撤单临界次日（深市 20160105 / 沪市 20211108）或缓存缺失时自动回退冷读 prev_date，保证 100% 逐位一致。
     let specs = stream_specs();
-    let prep_unordered: Vec<(usize, Option<StockDayPrepared>, Option<StockDayPrepared>)> = order
-        .par_iter()
-        .with_max_len(1)
-        .map_init(
-            || (PrepScratch::default(), Vec::new()),
-            |(ps, ca_buf), &orig_idx| {
-                let code = &codes[orig_idx];
-                let need_cxl = cxl_available(code, date, prev_date);
+    let prep_unordered: Vec<(usize, bool, Option<StockDayPrepared>, bool, Option<StockDayPrepared>)> =
+        order
+            .par_iter()
+            .with_max_len(1)
+            .map_init(
+                || (PrepScratch::default(), Vec::new()),
+                |(ps, ca_buf), &orig_idx| {
+                    let code = &codes[orig_idx];
+                    let need_cxl = cxl_available(code, date, prev_date);
 
-                let today_p = match read_trade_fast_inner(code, date, need_cxl, true) {
-                    Ok(mut all) => {
-                        let mt = read_market_fast_inner(code, date, true).unwrap_or_default();
-                        split_trades_cancels_inplace(&mut all, ca_buf);
-                        let p = prepare_stock_day(&all, ca_buf, &mt, &specs, true, ps);
-                        drop(all);
-                        drop(mt);
-                        p
-                    }
-                    Err(_) => None,
-                };
+                    let today_p = match read_trade_fast_inner(code, date, need_cxl, true) {
+                        Ok(mut all) => {
+                            let mt = read_market_fast_inner(code, date, true).unwrap_or_default();
+                            split_trades_cancels_inplace(&mut all, ca_buf);
+                            let p = prepare_stock_day(&all, ca_buf, &mt, &specs, true, ps);
+                            drop(all);
+                            drop(mt);
+                            p
+                        }
+                        Err(_) => None,
+                    };
 
-                let yest_p = match read_trade_fast_inner(code, prev_date, need_cxl, true) {
-                    Ok(mut all) => {
-                        let my = read_market_fast_inner(code, prev_date, true).unwrap_or_default();
-                        split_trades_cancels_inplace(&mut all, ca_buf);
-                        let p = prepare_stock_day(&all, ca_buf, &my, &specs, false, ps);
-                        drop(all);
-                        drop(my);
-                        p
-                    }
-                    Err(_) => None,
-                };
+                    let hit_prev_cache = prev_cache_ref
+                        .and_then(|m| m.get(code.as_str()))
+                        .is_some_and(|(cached_cxl, _)| *cached_cxl == need_cxl);
 
-                (orig_idx, today_p, yest_p)
-            },
-        )
-        .collect();
+                    let yest_owned_p = if hit_prev_cache {
+                        None
+                    } else {
+                        match read_trade_fast_inner(code, prev_date, need_cxl, true) {
+                            Ok(mut all) => {
+                                let my =
+                                    read_market_fast_inner(code, prev_date, true).unwrap_or_default();
+                                split_trades_cancels_inplace(&mut all, ca_buf);
+                                let p = prepare_stock_day(&all, ca_buf, &my, &specs, false, ps);
+                                drop(all);
+                                drop(my);
+                                p
+                            }
+                            Err(_) => None,
+                        }
+                    };
 
-    let mut today_days: Vec<Option<StockDayPrepared>> = vec![None; codes.len()];
-    let mut yest_days: Vec<Option<StockDayPrepared>> = vec![None; codes.len()];
-    for (orig_idx, td, yd) in prep_unordered {
+                    (orig_idx, need_cxl, today_p, hit_prev_cache, yest_owned_p)
+                },
+            )
+            .collect();
+
+    let n = codes.len();
+    let mut today_days: Vec<Option<StockDayPrepared>> = vec![None; n];
+    let mut today_with_cxl: Vec<bool> = vec![false; n];
+    let mut yest_owned: Vec<Option<StockDayPrepared>> = vec![None; n];
+    let mut yest_from_cache: Vec<bool> = vec![false; n];
+    for (orig_idx, need_cxl, td, hit_cache, yd_owned) in prep_unordered {
         today_days[orig_idx] = td;
-        yest_days[orig_idx] = yd;
+        today_with_cxl[orig_idx] = need_cxl;
+        yest_from_cache[orig_idx] = hit_cache;
+        yest_owned[orig_idx] = yd_owned;
     }
+
+    let today_refs: Vec<Option<&StockDayPrepared>> =
+        today_days.iter().map(|o| o.as_ref()).collect();
+    let yest_refs: Vec<Option<&StockDayPrepared>> = (0..n)
+        .map(|i| {
+            if yest_from_cache[i] {
+                prev_cache_ref
+                    .expect("yest_from_cache implies prev_cache present")
+                    .get(codes[i].as_str())
+                    .expect("yest_from_cache implies key present")
+                    .1
+                    .as_ref()
+            } else {
+                yest_owned[i].as_ref()
+            }
+        })
+        .collect();
 
     let flat_mat = assemble_all_factors(
         &codes,
-        &today_days,
-        &yest_days,
+        &today_refs,
+        &yest_refs,
         &ind,
         &prev_mv,
         &prev_turn,
         date,
         prev_date,
     );
-    drop(today_days);
-    drop(yest_days);
+    drop(today_refs);
+    drop(yest_refs);
+    drop(prev_cache);
+    drop(yest_owned);
+
+    if !cache_disabled {
+        // 原地瘦身今日编码（释放仅当日用到的 5 个时间钟量价字段），零拷贝 move 入 1 日有界滚动缓存
+        today_days.par_iter_mut().for_each(|opt| {
+            if let Some(ref mut s) = opt {
+                s.strip_to_yest_only();
+            }
+        });
+        let mut day_map: DayPrepMap = HashMap::with_capacity(n);
+        for (i, td) in today_days.into_iter().enumerate() {
+            day_map.insert(codes[i].clone(), (today_with_cxl[i], td));
+        }
+        put_cached_day((root, wl_hash, date), Arc::new(day_map));
+    } else {
+        drop(today_days);
+    }
 
     debug_assert_eq!(flat_mat.len(), codes.len() * N_FACTORS);
     Ok((codes, flat_mat))

@@ -2426,19 +2426,64 @@ fn group_demean(col: &[f32], group: &[i32], max_g: usize, out: &mut [f32]) {
     }
 }
 
+/// 生成全部 3 个时段共 N_KEYS = 2,226 个关键特征在 `raw_mat` 中的列偏移
+pub fn all_key_raw_cols() -> Vec<usize> {
+    let koffs = key_offsets_in_win();
+    let mut key_raw_cols = Vec::with_capacity(N_KEYS);
+    for wi in 0..3 {
+        for &ko in &koffs {
+            key_raw_cols.push(wi * PER_WIN + ko);
+        }
+    }
+    debug_assert_eq!(key_raw_cols.len(), N_KEYS);
+    key_raw_cols
+}
+
+/// 供下一交易日计算 `chg1d` 跨日差复用的最小前日快照（仅保留 `N_KEYS = 2,226` 关键列与 `cxl_ok`）。
+/// 单日全市场（5,500 股）约占 46.9 MiB，仅为完整 `SingleDayOutput`（~295 MiB）的 16%。
+pub struct PrevDaySummary {
+    pub codes: Vec<String>,
+    pub cxl_ok: Vec<bool>,
+    pub key_mat: Vec<f32>, // nrow * N_KEYS，按 all_key_raw_cols() 顺序行主序扁平存储
+}
+
+impl PrevDaySummary {
+    pub fn from_single_day(codes: Vec<String>, day: &SingleDayOutput) -> Self {
+        let nrow = codes.len();
+        debug_assert_eq!(day.cxl_ok.len(), nrow);
+        debug_assert_eq!(day.raw_mat.len(), nrow * N_RAW);
+        let key_raw_cols = all_key_raw_cols();
+        let mut key_mat = vec![f32::NAN; nrow * N_KEYS];
+        key_mat
+            .par_chunks_mut(N_KEYS)
+            .enumerate()
+            .for_each(|(i, dst)| {
+                let src = &day.raw_mat[(i * N_RAW)..((i + 1) * N_RAW)];
+                for (ki, &rc) in key_raw_cols.iter().enumerate() {
+                    dst[ki] = src[rc];
+                }
+            });
+        Self {
+            codes,
+            cxl_ok: day.cxl_ok.clone(),
+            key_mat,
+        }
+    }
+}
+
 /// 组装最终完整 36,984 列因子矩阵（含 3 基础时段 + 3 时段差 + 3 组内变换 + 跨日差 chg1d）
 pub fn assemble_full_factors(
     today_codes: &[String],
     today: &SingleDayOutput,
-    prev_codes: &[String],
-    prev: &SingleDayOutput,
+    prev: &PrevDaySummary,
     cxl_col_mask: &[bool],
 ) -> Vec<f32> {
     let nrow = today_codes.len();
     let mut mat = vec![f32::NAN; nrow * N_FACTORS];
 
     // 建立 prev 代码到行号的排序二分查找表（不用无序遍历 HashMap）
-    let mut prev_sorted: Vec<(&str, usize)> = prev_codes
+    let mut prev_sorted: Vec<(&str, usize)> = prev
+        .codes
         .iter()
         .enumerate()
         .map(|(i, s)| (s.as_str(), i))
@@ -2454,13 +2499,7 @@ pub fn assemble_full_factors(
         })
         .collect();
 
-    let koffs = key_offsets_in_win();
-    let mut key_raw_cols = Vec::with_capacity(N_KEYS);
-    for wi in 0..3 {
-        for &ko in &koffs {
-            key_raw_cols.push(wi * PER_WIN + ko);
-        }
-    }
+    let key_raw_cols = all_key_raw_cols();
 
     // 1. 填充 N_RAW (0..14040)、3 种时段差 (14040..28080) 以及 chg1d 跨日差
     let off_chg1d = N_RAW + N_DIFF + 3 * N_KEYS;
@@ -2479,12 +2518,12 @@ pub fn assemble_full_factors(
             }
 
             if let Some(pi) = prev_row_of[i] {
-                let praw = &prev.raw_mat[(pi * N_RAW)..((pi + 1) * N_RAW)];
+                let pkey = &prev.key_mat[(pi * N_KEYS)..((pi + 1) * N_KEYS)];
                 for (ki, &rc) in key_raw_cols.iter().enumerate() {
                     if cxl_col_mask[off_chg1d + ki] && !(today.cxl_ok[i] && prev.cxl_ok[pi]) {
                         row[off_chg1d + ki] = f32::NAN;
                     } else {
-                        row[off_chg1d + ki] = traw[rc] - praw[rc];
+                        row[off_chg1d + ki] = traw[rc] - pkey[ki];
                     }
                 }
             }

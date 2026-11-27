@@ -209,6 +209,30 @@ impl StockDayBankWriter {
             slot_valid,
         );
     }
+
+    /// 将已编码好的源仓库中 `src_idx` 槽位（全部字母表、表型、mask、成交量与有效标志）整槽拷贝到目标 `dst_idx`。
+    ///
+    /// # Safety
+    /// 调用方必须保证 `dst_idx < dst_n_stocks` 仅被唯一线程写入一次、`src_idx < src.len()`，
+    /// 且目标 `StockDayBank` 存活期间无并发读者。
+    #[inline]
+    pub unsafe fn copy_slot_from(self, dst_idx: usize, src: &StockDayBank, src_idx: usize) {
+        let dst_bytes = std::slice::from_raw_parts_mut(
+            self.bytes_ptr.add(dst_idx * BYTES_PER_STOCK),
+            BYTES_PER_STOCK,
+        );
+        let src_bytes = &src.bytes[src_idx * BYTES_PER_STOCK..(src_idx + 1) * BYTES_PER_STOCK];
+        dst_bytes.copy_from_slice(src_bytes);
+
+        let dst_vol = std::slice::from_raw_parts_mut(
+            self.vol_ptr.add(dst_idx * TOTAL_SLOTS),
+            TOTAL_SLOTS,
+        );
+        let src_vol = &src.vol[src_idx * TOTAL_SLOTS..(src_idx + 1) * TOTAL_SLOTS];
+        dst_vol.copy_from_slice(src_vol);
+
+        *self.valid_ptr.add(dst_idx) = src.valid[src_idx];
+    }
 }
 
 #[derive(Clone, Copy)]

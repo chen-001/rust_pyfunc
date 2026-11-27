@@ -6,7 +6,7 @@
 //! - Stage 0（`prep_day_reads`）：按微秒时间与委托序号确定性排序，为撤单记录对齐当时成交参考价；
 //! - Stage 1（`build_side_raw_contigs`）：按物理委托编号 2~3 趟基数排序线性扫描精确聚合，整手 `ln` LUT 零超越函数开销；
 //! - Stage 2（`forward_stage2_all4_fused` + `extract_and_eval_fused_mode`）：全量 SoA + AVX-512 16/8 路单趟四模式融合 DAG DP（含非 AVX-512 标量安全回退）+ 叶节点定理 3 趟基数排序 + 64B 对齐 `ExtNode` + 2 节点快路径 + 计数直方图 & 11-bit MSB 桶化精确谱系；
-//! - 全市场调度与横截面合成（`mod`）：将 `2 * nrow` 个独立 `(股, 日)` 任务按文件大小 LPT 降序派发，连续展平切片直写，并行合成三时段原始（6,420）+ 三时段差（6,420）+ 跨日差（6,420）+ 全天五维组相对（10,700）+ 下午尾盘双组超额（2,752）= 32,712 列；
+//! - 全市场调度与横截面合成（`mod`）：内置进程内有界 1 日滚动内存缓存（键 `(root, wl_hash, date)`，值 `Arc<(codes, raw_today_flat)>` ≈ 131 MB，受 `RUST_PYFUNC_DISABLE_GENEDP_CACHE` 控制），连续交易日零读盘、零重算复用前日原始层；未命中/当日任务按文件大小 LPT 降序派发并连续展平直写，并行合成三时段原始（6,420）+ 三时段差（6,420）+ 跨日差（6,420）+ 全天五维组相对（10,700）+ 下午尾盘双组超额（2,752）= 32,712 列；
 //! - 撤单可用性红线：仅含 `cxl` 的 8,164 列（`buy_cxl`/`sell_cxl`/`cxl_bs`/`naive_cxl_*` 及其时段差、跨日差、组相对衍生）在沪市 20211105 / 深市 20160104 之前严格写 `NaN`；
 //! - 统一 Level2 读取与文件大小查询经 `reader.rs` 收口至 `crate::fast_csv_reader`，白名单、前一日与日频变量经 `crate::data_paths` / `crate::genedp_common` 解析，零硬编码路径。
 
@@ -23,6 +23,33 @@ use rayon::prelude::*;
 use reader::{read_trade_fast_inner, transaction_csv_file_size};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+type DayCacheKey = (String, u64, i64);
+type CachedDayRaw = (Vec<String>, Vec<f32>);
+
+/// 进程内有界 1 日滚动缓存：键为 `(root, wl_hash, date)`，值为 `Arc<(codes, raw_today_flat)>`（约 131 MB）。
+/// 配合升序成块派发，连续交易日的 `prev` 零读盘、零重算直接命中上一轮 `today`。
+fn day_raw_cache() -> &'static Mutex<Option<(DayCacheKey, Arc<CachedDayRaw>)>> {
+    static CACHE: OnceLock<Mutex<Option<(DayCacheKey, Arc<CachedDayRaw>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn get_cached_day_raw(root: &str, wl_hash: u64, date: i64) -> Option<Arc<CachedDayRaw>> {
+    let guard = day_raw_cache().lock().ok()?;
+    if let Some(((ref r, h, d), ref entry)) = *guard {
+        if h == wl_hash && d == date && r == root {
+            return Some(Arc::clone(entry));
+        }
+    }
+    None
+}
+
+fn put_cached_day_raw(key: DayCacheKey, entry: Arc<CachedDayRaw>) {
+    if let Ok(mut guard) = day_raw_cache().lock() {
+        *guard = Some((key, entry));
+    }
+}
 
 /// 核心截面衍生集：下午与尾盘的子集 B (448) + 子集 C (240) = 688 列/时段 × 2 时段 = 1,376 列
 const N_PM_TAIL_CORE: usize = 2 * (N_SUB_B + N_SUB_C); // 1,376
@@ -282,7 +309,7 @@ pub fn compute_genedp_d13_assembly_full(date: i64) -> std::io::Result<(Vec<Strin
     })?;
     let root = crate::genedp_common::level2_root_string();
     let sym_map = crate::data_paths::basic_info_path("symbol_map.csv");
-    let (codes, _, _) =
+    let (codes, _, wl_hash) =
         crate::genedp_common::stock_codes_whitelisted(&root, &sym_map, date, "transaction")
             .map_err(crate::genedp_common::invalid)?;
     if codes.is_empty() {
@@ -295,27 +322,78 @@ pub fn compute_genedp_d13_assembly_full(date: i64) -> std::io::Result<(Vec<Strin
     let ind_vals = read_h5_row_aligned("SzBa", "industry", date, &codes)?;
     let cap_vals = read_h5_row_aligned("DailyDerived", "S_DQ_MV", date, &codes)?;
 
-    // 拆分为 2*nrow 个独立 (股, 日) 任务并按文件字节大小降序做动态 LPT 调度，消除大票拖尾失衡且仅维护当前线程池线程数份工作区
-    let mut tasks: Vec<(usize, bool, u64)> = (0..(nrow * 2))
-        .into_par_iter()
-        .map(|t| {
-            let idx = t >> 1;
-            let is_today = (t & 1) == 0;
-            let day = if is_today { date } else { prev };
-            let sz = transaction_csv_file_size(&codes[idx], day);
-            (idx, is_today, sz)
-        })
-        .collect();
-    tasks.sort_unstable_by(|a, b| {
-        b.2.cmp(&a.2)
-            .then_with(|| a.0.cmp(&b.0))
-            .then_with(|| b.1.cmp(&a.1))
-    });
+    let cache_disabled = crate::genedp_common::day_cache_disabled();
+    let cached_prev = if cache_disabled {
+        None
+    } else {
+        get_cached_day_raw(&root, wl_hash, prev)
+    };
 
     // 预分配展平输出矩阵与当日成交笔数数组（消除 10,000+ 次热路径 Vec<f32> 堆分配与 mmap_lock 争用）
     let mut raw_today_flat = vec![f32::NAN; nrow * N_RAW];
     let mut raw_prev_flat = vec![f32::NAN; nrow * N_RAW];
     let mut trade_counts = vec![0u32; nrow];
+
+    // 命中前一日有界滚动缓存时直接按代码二分对齐拷贝 raw_prev_flat，仅对极少数前日未见代码回退原读盘路径
+    let mut prev_hit = false;
+    let mut prev_miss_indices: Vec<usize> = Vec::new();
+    if let Some(prev_arc) = cached_prev {
+        prev_hit = true;
+        let (prev_codes, prev_raw) = prev_arc.as_ref();
+        debug_assert_eq!(prev_raw.len(), prev_codes.len() * N_RAW);
+        let prev_match: Vec<Option<usize>> = codes
+            .iter()
+            .map(|c| prev_codes.binary_search(c).ok())
+            .collect();
+        raw_prev_flat
+            .par_chunks_mut(N_RAW)
+            .enumerate()
+            .for_each(|(idx, dst)| {
+                if let Some(p_idx) = prev_match[idx] {
+                    dst.copy_from_slice(&prev_raw[p_idx * N_RAW..(p_idx + 1) * N_RAW]);
+                }
+            });
+        for (idx, m) in prev_match.iter().enumerate() {
+            if m.is_none() {
+                prev_miss_indices.push(idx);
+            }
+        }
+        drop(prev_arc);
+    }
+
+    // 拆分为独立 (股, 日) 任务并按文件字节大小降序做动态 LPT 调度；命中前日缓存时省去约 50% 读盘与 50% DAG DP 计算
+    let mut tasks: Vec<(usize, bool, u64)> = if prev_hit {
+        let n_miss = prev_miss_indices.len();
+        (0..(nrow + n_miss))
+            .into_par_iter()
+            .map(|t| {
+                if t < nrow {
+                    let sz = transaction_csv_file_size(&codes[t], date);
+                    (t, true, sz)
+                } else {
+                    let idx = prev_miss_indices[t - nrow];
+                    let sz = transaction_csv_file_size(&codes[idx], prev);
+                    (idx, false, sz)
+                }
+            })
+            .collect()
+    } else {
+        (0..(nrow * 2))
+            .into_par_iter()
+            .map(|t| {
+                let idx = t >> 1;
+                let is_today = (t & 1) == 0;
+                let day = if is_today { date } else { prev };
+                let sz = transaction_csv_file_size(&codes[idx], day);
+                (idx, is_today, sz)
+            })
+            .collect()
+    };
+    tasks.sort_unstable_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| b.1.cmp(&a.1))
+    });
 
     let today_ptr = SyncMutPtr(raw_today_flat.as_mut_ptr());
     let prev_ptr = SyncMutPtr(raw_prev_flat.as_mut_ptr());
@@ -354,6 +432,20 @@ pub fn compute_genedp_d13_assembly_full(date: i64) -> std::io::Result<(Vec<Strin
         }
     });
 
+    // 零拷贝将 raw_today_flat 移入 Arc 并写入有界 1 日滚动缓存（同时覆盖释放旧日缓存，避免后续 mat 阶段双份滞留）
+    let raw_today_arc = Arc::new((
+        if cache_disabled {
+            Vec::new()
+        } else {
+            codes.clone()
+        },
+        raw_today_flat,
+    ));
+    if !cache_disabled {
+        put_cached_day_raw((root, wl_hash, date), Arc::clone(&raw_today_arc));
+    }
+    let raw_today_slice: &[f32] = &raw_today_arc.1;
+
     // 构建三类横截面分组：申万一级行业 (1..31)、流通市值十档 (0..9)、当日成交笔数活跃度十档 (0..9)
     let ind_grp: Vec<i32> = ind_vals
         .iter()
@@ -385,7 +477,7 @@ pub fn compute_genedp_d13_assembly_full(date: i64) -> std::io::Result<(Vec<Strin
     mat.par_chunks_mut(N_FACTORS)
         .enumerate()
         .for_each(|(i, row)| {
-            let rt = &raw_today_flat[i * N_RAW..(i + 1) * N_RAW];
+            let rt = &raw_today_slice[i * N_RAW..(i + 1) * N_RAW];
             let rp = &raw_prev_flat[i * N_RAW..(i + 1) * N_RAW];
             row[..N_RAW].copy_from_slice(rt);
             let mut off = N_RAW;
@@ -421,7 +513,7 @@ pub fn compute_genedp_d13_assembly_full(date: i64) -> std::io::Result<(Vec<Strin
                     let g_kind = q / PER_WIN;
                     let raw_c = q % PER_WIN;
                     for i in 0..nrow {
-                        src[i] = raw_today_flat[i * N_RAW + raw_c];
+                        src[i] = raw_today_slice[i * N_RAW + raw_c];
                     }
                     match g_kind {
                         0 => group_demean_col(src, &ind_grp, &mut out_col),
@@ -435,7 +527,7 @@ pub fn compute_genedp_d13_assembly_full(date: i64) -> std::io::Result<(Vec<Strin
                     let g_kind = rem / N_PM_TAIL_CORE;
                     let raw_c = pt_cols[rem % N_PM_TAIL_CORE];
                     for i in 0..nrow {
-                        src[i] = raw_today_flat[i * N_RAW + raw_c];
+                        src[i] = raw_today_slice[i * N_RAW + raw_c];
                     }
                     if g_kind == 0 {
                         group_demean_col(src, &ind_grp, &mut out_col);
@@ -447,7 +539,7 @@ pub fn compute_genedp_d13_assembly_full(date: i64) -> std::io::Result<(Vec<Strin
             },
         )
         .collect();
-    drop(raw_today_flat);
+    drop(raw_today_arc);
 
     mat.par_chunks_mut(N_FACTORS)
         .enumerate()

@@ -4532,15 +4532,49 @@ fn run_multiprocess_cross_section(
     let start = std::time::Instant::now();
 
     py.allow_threads(|| -> PyResult<()> {
-        // 任务队列：前段按连续 8 个交易日成块派发（块间从近到远优先消化大日，块内反转成时间升序让昨天=上一轮今天，零重算命中缓存），
-        // 尾段最后 min(total, n_workers * 4) 天拆成单日块精细窃取，彻底消除长尾空转。
+        // 任务队列：
+        // 1) 前段按连续 16 个交易日成块（天数不足时自适应回退至 8/4），块内反转成时间升序让昨天=上一轮今天，
+        //    最大化命中 worker 进程内跨日滚动缓存（单日前置命中率 15/16 = 93.75%，5日前置命中率 >80%）；
+        // 2) 块间按 n_workers 个年代分层交错轮询派发（如 2026 与 2024/2022/2020/2018/2016 并行），
+        //    避免 8 个进程全部拥堵在同一块物理 NVMe 分区（如 nvme0n1）而让另一块高速 NVMe（nvme3n1）空转；
+        // 3) 尾段最后 min(total, n_workers * 4) 天拆成单日块精细窃取，彻底消除长尾空转。
         let (task_tx, task_rx) = crossbeam::channel::unbounded::<Vec<i64>>();
         let fine_tail = (n_workers * 4).min(pending.len());
         let bulk_end = pending.len().saturating_sub(fine_tail);
-        for chunk in pending[..bulk_end].chunks(8) {
-            let mut asc_chunk = chunk.to_vec();
-            asc_chunk.reverse();
-            let _ = task_tx.send(asc_chunk);
+        let chunk_sz = if bulk_end >= n_workers.saturating_mul(16).max(16) {
+            16usize
+        } else if bulk_end >= n_workers.saturating_mul(8).max(8) {
+            8usize
+        } else {
+            4usize
+        };
+        let bulk_chunks: Vec<Vec<i64>> = pending[..bulk_end]
+            .chunks(chunk_sz)
+            .map(|chunk| {
+                let mut asc_chunk = chunk.to_vec();
+                asc_chunk.reverse();
+                asc_chunk
+            })
+            .collect();
+        let n_chunks = bulk_chunks.len();
+        if n_chunks > 0 {
+            let n_lanes = n_workers.max(1).min(n_chunks);
+            let mut lanes: Vec<std::ops::Range<usize>> = Vec::with_capacity(n_lanes);
+            let mut cur = 0usize;
+            for lane in 0..n_lanes {
+                let len = n_chunks / n_lanes + usize::from(lane < (n_chunks % n_lanes));
+                lanes.push(cur..cur + len);
+                cur += len;
+            }
+            let max_lane_len = lanes.iter().map(|r| r.len()).max().unwrap_or(0);
+            for step in 0..max_lane_len {
+                for r in &lanes {
+                    let idx = r.start + step;
+                    if idx < r.end {
+                        let _ = task_tx.send(bulk_chunks[idx].clone());
+                    }
+                }
+            }
         }
         for &d in &pending[bulk_end..] {
             let _ = task_tx.send(vec![d]);

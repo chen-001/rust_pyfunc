@@ -16,15 +16,46 @@ pub mod reader;
 
 use factors::{
     assemble_full_factors, compute_single_day_raw, factor_names, is_cxl_column_mask,
-    release_worker_scratch,
+    release_worker_scratch, PrevDaySummary,
 };
 use hdf5_metno as hdf5;
 use pyo3::prelude::*;
-use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const N_FACTORS: usize = factors::N_FACTORS;
 const _: () = assert!(N_FACTORS == 36_984);
+
+/// 进程内有界跨日滚动缓存键：`(level2_root, vars_root, wl_hash, date)`。
+/// 仅缓存已计算完成当日的最小 `PrevDaySummary`（2,226 关键列 + `cxl_ok` + `codes`，5,500 股约 46.9 MiB），
+/// 最多保留 2 天并淘汰最旧条目，零前视、无内存泄漏。
+type PrevCacheKey = (String, String, u64, i64);
+const MAX_PREV_CACHE_ENTRIES: usize = 2;
+
+fn prev_day_cache() -> &'static Mutex<VecDeque<(PrevCacheKey, Arc<PrevDaySummary>)>> {
+    static CACHE: OnceLock<Mutex<VecDeque<(PrevCacheKey, Arc<PrevDaySummary>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_PREV_CACHE_ENTRIES + 1)))
+}
+
+fn get_cached_prev(key: &PrevCacheKey) -> Option<Arc<PrevDaySummary>> {
+    let guard = prev_day_cache().lock().ok()?;
+    guard
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| Arc::clone(v))
+}
+
+fn put_cached_prev(key: PrevCacheKey, summary: Arc<PrevDaySummary>) {
+    if let Ok(mut guard) = prev_day_cache().lock() {
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+            guard.remove(pos);
+        }
+        while guard.len() >= MAX_PREV_CACHE_ENTRIES {
+            guard.pop_front();
+        }
+        guard.push_back((key, summary));
+    }
+}
 
 /// 返回全部 36,984 个领先滞后因子列名（顺序与沙箱 100% 一致）。
 pub fn genedp_d06_lead_lag_names() -> Vec<String> {
@@ -133,8 +164,9 @@ pub fn compute_genedp_d06_lead_lag_full(date: i64) -> std::io::Result<(Vec<Strin
     })?;
 
     let root = crate::genedp_common::level2_root_string();
+    let vars_dir = crate::data_paths::vars_root().to_string_lossy().into_owned();
     let sym_map = crate::data_paths::basic_info_path("symbol_map.csv");
-    let (codes, _, _) =
+    let (codes, _, wl_hash) =
         crate::genedp_common::stock_codes_whitelisted(&root, &sym_map, date, "transaction")
             .map_err(crate::genedp_common::invalid)?;
     if codes.is_empty() {
@@ -142,27 +174,55 @@ pub fn compute_genedp_d06_lead_lag_full(date: i64) -> std::io::Result<(Vec<Strin
             "日期 {date} 在白名单下匹配到 0 只股票"
         )));
     }
-    let (prev_codes, _, _) =
-        crate::genedp_common::stock_codes_whitelisted(&root, &sym_map, prev_date, "transaction")
-            .map_err(crate::genedp_common::invalid)?;
-    if prev_codes.is_empty() {
-        return Err(crate::genedp_common::invalid(format!(
-            "前置日期 {prev_date} 在白名单下匹配到 0 只股票"
-        )));
-    }
 
     let (ind, cap, trn) = load_daily_inputs(date, &codes)?;
-    let (pind, pcap, ptrn) = load_daily_inputs(prev_date, &prev_codes)?;
+
+    let cache_enabled = !crate::genedp_common::day_cache_disabled();
+    let prev_cache_key = (root.clone(), vars_dir.clone(), wl_hash, prev_date);
+    let cached_prev = if cache_enabled {
+        get_cached_prev(&prev_cache_key)
+    } else {
+        None
+    };
 
     let _cleanup = ScratchCleanupGuard;
 
+    // 命中进程内滚动缓存时：零读盘、零日频 H5、零重算直接复用前一日关键快照；
+    // 未命中时先冷算前日并立即压缩为 47 MiB 快照释放完整 raw_mat，降低冷启动峰值内存。
+    let prev_summary: Arc<PrevDaySummary> = if let Some(hit) = cached_prev {
+        hit
+    } else {
+        let (prev_codes, _, _) = crate::genedp_common::stock_codes_whitelisted(
+            &root,
+            &sym_map,
+            prev_date,
+            "transaction",
+        )
+        .map_err(crate::genedp_common::invalid)?;
+        if prev_codes.is_empty() {
+            return Err(crate::genedp_common::invalid(format!(
+                "前置日期 {prev_date} 在白名单下匹配到 0 只股票"
+            )));
+        }
+        let (pind, pcap, ptrn) = load_daily_inputs(prev_date, &prev_codes)?;
+        let prev_out = compute_single_day_raw(prev_date, &prev_codes, &pind, &pcap, &ptrn, true);
+        let summary = Arc::new(PrevDaySummary::from_single_day(prev_codes, &prev_out));
+        drop(prev_out);
+        summary
+    };
+
     let today_out = compute_single_day_raw(date, &codes, &ind, &cap, &trn, false);
-    let prev_out = compute_single_day_raw(prev_date, &prev_codes, &pind, &pcap, &ptrn, true);
 
     let cxl_mask = cached_cxl_mask();
-    let full_mat = assemble_full_factors(&codes, &today_out, &prev_codes, &prev_out, cxl_mask);
+    let full_mat = assemble_full_factors(&codes, &today_out, &prev_summary, cxl_mask);
+
+    if cache_enabled {
+        let today_summary = Arc::new(PrevDaySummary::from_single_day(codes.clone(), &today_out));
+        put_cached_prev((root, vars_dir, wl_hash, date), today_summary);
+    }
+
     drop(today_out);
-    drop(prev_out);
+    drop(prev_summary);
 
     debug_assert_eq!(full_mat.len(), codes.len() * N_FACTORS);
     Ok((codes, full_mat))

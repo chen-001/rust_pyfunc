@@ -173,3 +173,11 @@ pub fn run_in_50_threads<T: Send>(f: impl FnOnce() -> T + Send) -> std::io::Resu
 pub fn invalid(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidData, msg.into())
 }
+
+/// 是否禁用 worker 进程内跨日滚动内存缓存（默认启用；设 `RUST_PYFUNC_DISABLE_GENEDP_CACHE=1` 强制每日前置冷读，用于验收对账）。
+#[inline]
+pub fn day_cache_disabled() -> bool {
+    std::env::var("RUST_PYFUNC_DISABLE_GENEDP_CACHE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}

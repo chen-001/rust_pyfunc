@@ -9,6 +9,7 @@
 use super::data_io::{cxl_available, HistoricalDailyContext, Whitelist};
 use super::letters::{MarketDaySnap, ALPHA_USES_CXL, K_STATES, N_ALPHA, N_WIN, WIN_SPECS};
 use rayon::prelude::*;
+use std::sync::Arc;
 
 pub const N_IND: usize = 32; // 0 = 未知回退市场，1..=31 = 申万一级行业
 pub const SCALE_INT: f64 = 100.0; // 浮点计分表 [-4.0, +4.0] 放大 100 倍转 i32 供高精度 SIMD DP
@@ -382,7 +383,7 @@ pub fn build_stock_stream_profile(
     sid: usize,
     wi: usize,
     ai: usize,
-    hist_snaps: &[MarketDaySnap],
+    hist_snaps: &[Arc<MarketDaySnap>],
     hist_luts: &[Vec<u32>],
 ) -> StockHistProfile {
     let n_hist = hist_snaps.len();
@@ -641,7 +642,7 @@ struct DayStreamCounts {
 pub fn learn_historical_suite(
     target_date: i64,
     wl: &Whitelist,
-    hist_snaps: &[MarketDaySnap],
+    hist_snaps: &[Arc<MarketDaySnap>],
     hist_ctx: &HistoricalDailyContext,
 ) -> (LearnedSuite, Vec<Vec<u32>>) {
     let n_hist = hist_snaps.len();

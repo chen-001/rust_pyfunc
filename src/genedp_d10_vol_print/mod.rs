@@ -24,10 +24,11 @@ use hdf5_metno as hdf5;
 use pyo3::prelude::*;
 use rayon::prelude::*;
 use reader::read_trade_fast_inner;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::io::{Error, ErrorKind};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const N_FACTORS: usize = 19_368;
 
@@ -456,11 +457,47 @@ struct SingleDayBase {
     act_rank_b: Vec<Vec<f32>>, // 864 列，每列长度 m
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct DayCacheKey {
+    root: String,
+    vars_dir: String,
+    wl_hash: u64,
+    date: i64,
+}
+
+/// 进程内有界 1 日滚动缓存：连续交易日计算时使 `prev_date` 零读盘、零重算直接命中上一轮 `today`。
+/// 严格受 `crate::genedp_common::day_cache_disabled()` 门控（禁用时既不读也不写）。
+fn day_base_cache() -> &'static Mutex<Option<(DayCacheKey, Arc<SingleDayBase>)>> {
+    static CACHE: OnceLock<Mutex<Option<(DayCacheKey, Arc<SingleDayBase>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn get_cached_day_base(key: &DayCacheKey) -> Option<Arc<SingleDayBase>> {
+    if crate::genedp_common::day_cache_disabled() {
+        return None;
+    }
+    let guard = day_base_cache().lock().ok()?;
+    match guard.as_ref() {
+        Some((k, v)) if k == key => Some(Arc::clone(v)),
+        _ => None,
+    }
+}
+
+fn put_cached_day_base(key: DayCacheKey, base: Arc<SingleDayBase>) {
+    if crate::genedp_common::day_cache_disabled() {
+        return;
+    }
+    if let Ok(mut guard) = day_base_cache().lock() {
+        *guard = Some((key, base));
+    }
+}
+
 fn compute_single_day_base(
     date: i64,
     prev_for_meta: Option<i64>,
     root: &str,
     reuse_pool: &mut Vec<StockPrepared>,
+    recycle_for_next: bool,
 ) -> std::io::Result<SingleDayBase> {
     let codes = whitelisted_codes_for_date(root, date)?;
     let m = codes.len();
@@ -687,13 +724,17 @@ fn compute_single_day_base(
         )
         .collect();
 
-    // 回收 StockPrepared 平坦缓冲留给前一日零分配复用
-    reuse_pool.clear();
-    reuse_pool.reserve(m);
-    for sp_opt in prepared {
-        if let Some(sp) = sp_opt {
-            reuse_pool.push(sp);
+    // 回收 StockPrepared 平坦缓冲留给前一日零分配复用；无需复用时直接并行释放
+    if recycle_for_next {
+        reuse_pool.clear();
+        reuse_pool.reserve(m);
+        for sp_opt in prepared {
+            if let Some(sp) = sp_opt {
+                reuse_pool.push(sp);
+            }
         }
+    } else {
+        prepared.into_par_iter().for_each(drop);
     }
 
     Ok(SingleDayBase {
@@ -708,10 +749,10 @@ fn compute_single_day_base(
     })
 }
 
-fn assemble_full_columns(
-    today: SingleDayBase,
+fn assemble_full_columns<'a>(
+    today: &'a SingleDayBase,
     prev: Option<&SingleDayBase>,
-) -> (Vec<String>, Vec<Vec<f32>>) {
+) -> Vec<Cow<'a, [f32]>> {
     let m = today.codes.len();
     let n_raw_a = today.raw_a.len();
     let n_raw_b = today.raw_b.len();
@@ -917,41 +958,31 @@ fn assemble_full_columns(
         })
         .collect();
 
-    let SingleDayBase {
-        codes,
-        cxl_ok,
-        raw_a,
-        act_rank_a,
-        raw_b,
-        act_rank_b,
-        ..
-    } = today;
-
-    let mut cols: Vec<Vec<f32>> = Vec::with_capacity(N_FACTORS);
-    cols.extend(raw_a);
-    cols.extend(act_rank_a);
-    cols.extend(cap_rank_a);
-    cols.extend(ind_rank_a);
-    cols.extend(idx_rank_a);
-    cols.extend(a3_cols);
-    cols.extend(a4_cols);
-    cols.extend(raw_b);
-    cols.extend(act_rank_b);
-    cols.extend(ind_rank_b);
-    cols.extend(b3_cols);
-    cols.extend(b4_cols);
+    let mut cols: Vec<Cow<'a, [f32]>> = Vec::with_capacity(N_FACTORS);
+    cols.extend(today.raw_a.iter().map(|v| Cow::Borrowed(v.as_slice())));
+    cols.extend(today.act_rank_a.iter().map(|v| Cow::Borrowed(v.as_slice())));
+    cols.extend(cap_rank_a.into_iter().map(Cow::Owned));
+    cols.extend(ind_rank_a.into_iter().map(Cow::Owned));
+    cols.extend(idx_rank_a.into_iter().map(Cow::Owned));
+    cols.extend(a3_cols.into_iter().map(Cow::Owned));
+    cols.extend(a4_cols.into_iter().map(Cow::Owned));
+    cols.extend(today.raw_b.iter().map(|v| Cow::Borrowed(v.as_slice())));
+    cols.extend(today.act_rank_b.iter().map(|v| Cow::Borrowed(v.as_slice())));
+    cols.extend(ind_rank_b.into_iter().map(Cow::Owned));
+    cols.extend(b3_cols.into_iter().map(Cow::Owned));
+    cols.extend(b4_cols.into_iter().map(Cow::Owned));
     for [a, b] in c1_cols {
-        cols.push(a);
-        cols.push(b);
+        cols.push(Cow::Owned(a));
+        cols.push(Cow::Owned(b));
     }
     for [a, b, c] in c2_cols {
-        cols.push(a);
-        cols.push(b);
-        cols.push(c);
+        cols.push(Cow::Owned(a));
+        cols.push(Cow::Owned(b));
+        cols.push(Cow::Owned(c));
     }
     for [a, b] in c3_cols {
-        cols.push(a);
-        cols.push(b);
+        cols.push(Cow::Owned(a));
+        cols.push(Cow::Owned(b));
     }
 
     assert_eq!(cols.len(), N_FACTORS);
@@ -959,22 +990,22 @@ fn assemble_full_columns(
     let cxl_flags = cxl_col_flags();
     for (c_idx, &is_cxl) in cxl_flags.iter().enumerate() {
         if is_cxl {
-            let col = &cols[c_idx];
+            let col: &[f32] = &cols[c_idx];
             for i in 0..m {
-                if !cxl_ok[i] {
+                if !today.cxl_ok[i] {
                     assert!(
                         col[i].is_nan(),
                         "撤单不可用股票 {} 在撤单列 #{c_idx} 出现了非空值!",
-                        codes[i]
+                        today.codes[i]
                     );
                 }
             }
         }
     }
-    (codes, cols)
+    cols
 }
 
-fn transpose_cols_to_flat(cols: &[Vec<f32>], m: usize) -> Vec<f32> {
+fn transpose_cols_to_flat(cols: &[Cow<'_, [f32]>], m: usize) -> Vec<f32> {
     let ncol = cols.len();
     let mut flat = vec![f32::NAN; m * ncol];
     const ROW_TILE: usize = 64;
@@ -984,7 +1015,7 @@ fn transpose_cols_to_flat(cols: &[Vec<f32>], m: usize) -> Vec<f32> {
             let r0 = ti * ROW_TILE;
             let n_rows = tile.len() / ncol;
             for c in 0..ncol {
-                let col = &cols[c];
+                let col: &[f32] = &cols[c];
                 for dr in 0..n_rows {
                     let v = col[r0 + dr];
                     tile[dr * ncol + c] = if v.is_finite() { v } else { f32::NAN };
@@ -996,22 +1027,65 @@ fn transpose_cols_to_flat(cols: &[Vec<f32>], m: usize) -> Vec<f32> {
 
 /// 核心唯一真相源：读当日及前一日全市场 Level2 逐笔/撤单与前日市值/行业/宽基成分，
 /// 计算全部 19,368 个单量指纹因子并返回按代码升序、行优先展平 `(codes, vals)`。
-/// 使用当前 rayon 线程池并行（不在内部自建线程池）。
+/// 使用当前 rayon 线程池并行（不在内部自建线程池）；默认启用进程内有界 1 日滚动缓存复用前日底座。
 pub fn compute_genedp_d10_vol_print_full(date: i64) -> std::io::Result<(Vec<String>, Vec<f32>)> {
     let root = crate::genedp_common::level2_root_string();
+    let vars_dir = crate::data_paths::vars_root().to_string_lossy().into_owned();
+    let sym_map = crate::data_paths::basic_info_path("symbol_map.csv");
+    let (_, wl_hash) = crate::genedp_common::load_symbol_whitelist(&sym_map)
+        .map_err(crate::genedp_common::invalid)?;
     let pdate = crate::genedp_common::prev_level2_date(date);
+
+    let prev_cached = pdate.and_then(|pd| {
+        get_cached_day_base(&DayCacheKey {
+            root: root.clone(),
+            vars_dir: vars_dir.clone(),
+            wl_hash,
+            date: pd,
+        })
+    });
+    let need_prev_compute = pdate.is_some() && prev_cached.is_none();
+
     let mut reuse_pool: Vec<StockPrepared> = Vec::new();
-    let today = compute_single_day_base(date, pdate, &root, &mut reuse_pool)?;
-    let prev_base = match pdate {
-        Some(pd) => {
+    let today = Arc::new(compute_single_day_base(
+        date,
+        pdate,
+        &root,
+        &mut reuse_pool,
+        need_prev_compute,
+    )?);
+
+    let prev_base: Option<Arc<SingleDayBase>> = match (pdate, prev_cached) {
+        (_, Some(cached)) => Some(cached),
+        (Some(pd), None) => {
             let pp = crate::genedp_common::prev_level2_date(pd);
-            Some(compute_single_day_base(pd, pp, &root, &mut reuse_pool)?)
+            Some(Arc::new(compute_single_day_base(
+                pd,
+                pp,
+                &root,
+                &mut reuse_pool,
+                false,
+            )?))
         }
-        None => None,
+        (None, None) => None,
     };
-    reuse_pool.into_par_iter().for_each(drop);
-    let (codes, cols) = assemble_full_columns(today, prev_base.as_ref());
+    if !reuse_pool.is_empty() {
+        reuse_pool.into_par_iter().for_each(drop);
+    }
+
+    put_cached_day_base(
+        DayCacheKey {
+            root,
+            vars_dir,
+            wl_hash,
+            date,
+        },
+        Arc::clone(&today),
+    );
+
+    let cols = assemble_full_columns(&today, prev_base.as_deref());
     drop(prev_base);
+    let codes = today.codes.clone();
     let m = codes.len();
     let flat = transpose_cols_to_flat(&cols, m);
     debug_assert_eq!(flat.len(), m * N_FACTORS);

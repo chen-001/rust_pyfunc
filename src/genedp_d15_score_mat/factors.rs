@@ -23,6 +23,7 @@ use super::matrices::{
 };
 use crate::features_core::{col_skew, col_std};
 use rayon::prelude::*;
+use std::sync::Arc;
 
 pub const N_PILLAR_A: usize = 192;
 pub const N_PILLAR_B: usize = 56;
@@ -905,7 +906,7 @@ fn compute_single_stream(
 pub fn compute_all_factors_for_day(
     target_date: i64,
     wl: &Whitelist,
-    hist_snaps: &[MarketDaySnap],
+    hist_snaps: &[Arc<MarketDaySnap>],
     hist_luts: &[Vec<u32>],
     today_snap: &MarketDaySnap,
     hist_ctx: &HistoricalDailyContext,

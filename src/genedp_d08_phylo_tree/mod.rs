@@ -2,7 +2,7 @@
 //! 由沙箱 `sandbox_genedp_d08_phylo_tree` 极限压速版无损迁入（全市场每股 27,884 个独立因子，与沙箱逐位等价）。
 //!
 //! 架构与口径：
-//! - 依赖当日（t）与前一日（t-1）全市场 Level2 逐笔/撤单/十档盘口，以及申万一级行业（<= t）与前日流通市值（<= t-1，严格零前视），不落盘任何中间结果；
+//! - 依赖当日（t）与前一日（t-1）全市场 Level2 逐笔/撤单/十档盘口，以及申万一级行业（<= t）与前日流通市值（<= t-1，严格零前视），不落盘任何中间文件；内置进程内有界 1 日滚动内存缓存（仅缓存单股前 3 时段编码产物，受 `RUST_PYFUNC_DISABLE_GENEDP_CACHE` 控制）；
 //! - 第 1 层（`letters`）：8 套微观行为字母表（price / volsig / size / big / cxl / oid / book / vc_volsig），全天单次大单识别与 30s 时间格零拷贝视图复用；
 //! - 第 2 层（`align_dist`）：1-vs-32 AVX-512BW 与 32-way AVX-512VBMI 无分支带状仿射空位动态规划 + 30 锚点与 18 维 k-mer 联合 4×16 AVX-512F 候选召回 + 行业全配对精确矩阵；
 //! - 第 3 层（`phylo_tree`）：全市场稀疏 UPGMA（Nearest-Neighbor Heap）、分层锚点导引 NJ、Kruskal MST + 行业内精确 UPGMA / AVX-512F Saitou-Nei NJ / MST + 双树支系跃迁；
@@ -27,8 +27,56 @@ use pyo3::prelude::*;
 use rayon::prelude::*;
 use reader::{read_market_fast, read_trade_fast_inner};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const N_FACTORS: usize = 27_884;
+
+/// 进程内有界 1 日滚动内存缓存（仅存单股前 3 时段 all/pm/tail 编码产物 `StockDayPack`，约 ~190 MB/日）：
+/// - 缓存键 `(level2_root, wl_hash, date)`；不含任何 H5 行业/市值数据；
+/// - 严格容量上限 1 条（新日写入原子覆盖并释放旧日）；
+/// - 尊重 `crate::genedp_common::day_cache_disabled()`（禁用时不读不写）。
+type DayPackCacheKey = (String, u64, i64);
+type DayPackMap = HashMap<String, StockDayPack>;
+
+fn day_pack_cache() -> &'static Mutex<Option<(DayPackCacheKey, Arc<DayPackMap>)>> {
+    static CACHE: OnceLock<Mutex<Option<(DayPackCacheKey, Arc<DayPackMap>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn get_cached_day_packs(key: &DayPackCacheKey) -> Option<Arc<DayPackMap>> {
+    if crate::genedp_common::day_cache_disabled() {
+        return None;
+    }
+    let guard = day_pack_cache().lock().ok()?;
+    match guard.as_ref() {
+        Some((k, v)) if k == key => Some(Arc::clone(v)),
+        _ => None,
+    }
+}
+
+fn put_cached_day_packs(key: DayPackCacheKey, map: Arc<DayPackMap>) {
+    if crate::genedp_common::day_cache_disabled() {
+        return;
+    }
+    if let Ok(mut guard) = day_pack_cache().lock() {
+        *guard = Some((key, map));
+    }
+}
+
+/// 单股单日 Level2 读盘与字母表编码（纯单股单日函数，与当日截面股票池/行业/市值完全无关）。
+fn load_and_encode_stock(code: &str, d_use: i64, sp_use: &[SliceSpec]) -> StockDayPack {
+    let need_cxl = cxl_available_single(code, d_use);
+    let all_tr = read_trade_fast_inner(code, d_use, need_cxl, true).unwrap_or_default();
+    if all_tr.is_empty() {
+        return StockDayPack {
+            states: vec![WinStockState::default(); sp_use.len()],
+            alphas: vec![Default::default(); sp_use.len()],
+        };
+    }
+    let (tr, ca) = split_trades_cancels(all_tr, need_cxl);
+    let mkt = read_market_fast(code, d_use).unwrap_or_default();
+    encode_stock_day(code, d_use, sp_use, &tr, &ca, &mkt)
+}
 
 const N_ANCHORS: usize = 30; // 30 锚点 + 18 k-mer = 48 维 (3 x 16 AVX-512 对齐)
 const CAND_TOP_K: usize = 24;
@@ -128,7 +176,7 @@ struct SliceAlphaTrees {
 fn build_slice_alpha_bundle(
     slice_tag: &str,
     alpha_idx: usize,
-    packs: &[StockDayPack],
+    packs: &[&StockDayPack],
     slice_idx: usize,
     industries: &[i32],
     log_caps: &[f64],
@@ -669,7 +717,7 @@ pub fn compute_genedp_d08_phylo_tree_full(date: i64) -> std::io::Result<(Vec<Str
     })?;
     let root = crate::genedp_common::level2_root_string();
     let sym_map = crate::data_paths::basic_info_path("symbol_map.csv");
-    let (codes, _, _) =
+    let (codes, _, wl_hash) =
         crate::genedp_common::stock_codes_whitelisted(&root, &sym_map, date, "transaction")
             .map_err(crate::genedp_common::invalid)?;
     if codes.is_empty() {
@@ -723,35 +771,69 @@ pub fn compute_genedp_d08_phylo_tree_full(date: i64) -> std::io::Result<(Vec<Str
         }
     }
 
-    // Step 1: 单池合并并行读取今日与昨日全市场 Level2（2 * n_stocks 个任务统一调度，消除长尾木桶等待）
+    // Step 1: 读取并编码今日与昨日全市场 Level2。
+    // 若进程内 1 日滚动缓存命中 prev_date，则昨日已编码股票零读盘、零重算、零拷贝直接借用，
+    // 仅对当日全部股票及昨日缓存未覆盖的极少数新股/复牌股合并并行读取。
     let prev_specs = &TODAY_SLICES[0..N_PREV_SLICES];
-    let mut combined_packs: Vec<StockDayPack> = (0..(2 * n_stocks))
-        .into_par_iter()
-        .map(|task_id| {
-            let is_today = task_id < n_stocks;
-            let idx = if is_today {
-                task_id
-            } else {
-                task_id - n_stocks
-            };
-            let code = &codes[idx];
-            let d_use = if is_today { date } else { prev_date };
-            let sp_use: &[SliceSpec] = if is_today { &TODAY_SLICES } else { prev_specs };
-            let need_cxl = cxl_available_single(code, d_use);
-            let all_tr = read_trade_fast_inner(code, d_use, need_cxl, true).unwrap_or_default();
-            if all_tr.is_empty() {
-                return StockDayPack {
-                    states: vec![WinStockState::default(); sp_use.len()],
-                    alphas: vec![Default::default(); sp_use.len()],
-                };
+    let cached_prev = get_cached_day_packs(&(root.clone(), wl_hash, prev_date));
+
+    let (today_packs, prev_owned, miss_owned, miss_slot_of): (
+        Vec<StockDayPack>,
+        Vec<StockDayPack>,
+        Vec<StockDayPack>,
+        Vec<usize>,
+    ) = if let Some(ref prev_map) = cached_prev {
+        let mut missing_indices: Vec<usize> = Vec::new();
+        let mut miss_slot_of = vec![usize::MAX; n_stocks];
+        for (idx, code) in codes.iter().enumerate() {
+            if !prev_map.contains_key(code.as_str()) {
+                miss_slot_of[idx] = missing_indices.len();
+                missing_indices.push(idx);
             }
-            let (tr, ca) = split_trades_cancels(all_tr, need_cxl);
-            let mkt = read_market_fast(code, d_use).unwrap_or_default();
-            encode_stock_day(code, d_use, sp_use, &tr, &ca, &mkt)
-        })
-        .collect();
-    let prev_packs = combined_packs.split_off(n_stocks);
-    let today_packs = combined_packs;
+        }
+        let n_miss = missing_indices.len();
+        let mut combined: Vec<StockDayPack> = (0..(n_stocks + n_miss))
+            .into_par_iter()
+            .map(|task_id| {
+                if task_id < n_stocks {
+                    load_and_encode_stock(&codes[task_id], date, &TODAY_SLICES)
+                } else {
+                    let idx = missing_indices[task_id - n_stocks];
+                    load_and_encode_stock(&codes[idx], prev_date, prev_specs)
+                }
+            })
+            .collect();
+        let miss_owned = combined.split_off(n_stocks);
+        (combined, Vec::new(), miss_owned, miss_slot_of)
+    } else {
+        let mut combined: Vec<StockDayPack> = (0..(2 * n_stocks))
+            .into_par_iter()
+            .map(|task_id| {
+                if task_id < n_stocks {
+                    load_and_encode_stock(&codes[task_id], date, &TODAY_SLICES)
+                } else {
+                    load_and_encode_stock(&codes[task_id - n_stocks], prev_date, prev_specs)
+                }
+            })
+            .collect();
+        let prev_owned = combined.split_off(n_stocks);
+        (combined, prev_owned, Vec::new(), Vec::new())
+    };
+
+    let today_pack_refs: Vec<&StockDayPack> = today_packs.iter().collect();
+    let prev_pack_refs: Vec<&StockDayPack> = if let Some(ref prev_map) = cached_prev {
+        (0..n_stocks)
+            .map(|idx| {
+                if let Some(p) = prev_map.get(codes[idx].as_str()) {
+                    p
+                } else {
+                    &miss_owned[miss_slot_of[idx]]
+                }
+            })
+            .collect()
+    } else {
+        prev_owned.iter().collect()
+    };
 
     // Step 2: 构建全部 63 个 (切片, 字母表) 的全市场树与行业精确树
     // 任务列表：(is_today, slice_idx, alpha_idx, need_ug, need_corr_tight)
@@ -800,7 +882,7 @@ pub fn compute_genedp_d08_phylo_tree_full(date: i64) -> std::io::Result<(Vec<Str
                 build_slice_alpha_bundle(
                     tag,
                     ai_idx,
-                    &today_packs,
+                    &today_pack_refs,
                     si,
                     &industries,
                     &log_caps,
@@ -816,7 +898,7 @@ pub fn compute_genedp_d08_phylo_tree_full(date: i64) -> std::io::Result<(Vec<Str
                 build_slice_alpha_bundle(
                     tag,
                     ai_idx,
-                    &prev_packs,
+                    &prev_pack_refs,
                     si,
                     &industries,
                     &log_caps,
@@ -827,7 +909,11 @@ pub fn compute_genedp_d08_phylo_tree_full(date: i64) -> std::io::Result<(Vec<Str
             ((is_today, si, ai_idx), b)
         })
         .collect();
-    drop(prev_packs);
+    drop(prev_pack_refs);
+    drop(today_pack_refs);
+    drop(prev_owned);
+    drop(miss_owned);
+    drop(cached_prev);
 
     let mut today_bundles: Vec<Vec<Option<SliceAlphaTrees>>> = (0..N_TODAY_SLICES)
         .map(|_| (0..N_ALPHAS).map(|_| None).collect())
@@ -1146,7 +1232,20 @@ pub fn compute_genedp_d08_phylo_tree_full(date: i64) -> std::io::Result<(Vec<Str
     }
     debug_assert_eq!(cols.len(), 13_296 + 7_776 + 5_376);
     drop(prev_bundles);
-    drop(today_packs);
+    // 将今日编码产物原地裁剪为前 3 个时段 (all/pm/tail) 并零拷贝存入进程内 1 日滚动缓存，供下一连续交易日复用
+    if !crate::genedp_common::day_cache_disabled() {
+        let mut day_map: DayPackMap = HashMap::with_capacity(n_stocks);
+        for (code, mut pack) in codes.iter().zip(today_packs.into_iter()) {
+            pack.states.truncate(N_PREV_SLICES);
+            pack.states.shrink_to_fit();
+            pack.alphas.truncate(N_PREV_SLICES);
+            pack.alphas.shrink_to_fit();
+            day_map.insert(code.clone(), pack);
+        }
+        put_cached_day_packs((root, wl_hash, date), Arc::new(day_map));
+    } else {
+        drop(today_packs);
+    }
 
     // ==================== Part 4: 粗粒度稳健性与行业/市值组内相对超额 (1,436 列) ====================
     // 4A. 全天 60s 粗粒度树及 (all60 - all30) 粒度差：7 时间钟字母表 × 3 树 × 22 × 2 = 924 列

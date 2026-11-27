@@ -15,14 +15,17 @@
 //!   之前严格为 `NaN`，临界日 `d1_` 跨日差亦自然为 `NaN`；
 //! - 历史依赖：严格依赖前一日（`t-1`）Level2 逐笔/盘口数据，2015 年最早有效计算起始日为 `20150106`；
 //! - 统一数据治理：白名单与日频 HDF5 路径全走 `crate::data_paths` / `crate::genedp_common`，零硬编码路径、
-//!   零全局 `mallopt`、TLS 超限自动缩容、2MB Worker 线程栈安全。
+//!   零全局 `mallopt`、TLS 超限自动缩容、2MB Worker 线程栈安全；支持进程内有界 1 日滚动内存缓存
+//!   （`RUST_PYFUNC_DISABLE_GENEDP_CACHE=1` 可强制禁用）。
 
 pub mod data_io;
 pub mod letters;
 pub mod msa;
 pub mod stream_reader;
 
-use data_io::{list_whitelisted_codes, load_day_groups, DayGroupMeta};
+use data_io::{
+    list_whitelisted_codes, list_whitelisted_codes_with_hash, load_day_groups, DayGroupMeta,
+};
 use letters::{
     build_stock_day_into, cxl_available_single, seq_len_of, std_band_of, DaySeqsSlab,
     StockDayMeta, StockDayScratch, ALPHA_NAMES, CLOCK_NAMES, N_ALPHAS, N_CLOCKS,
@@ -38,6 +41,7 @@ use pyo3::prelude::*;
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, OnceLock};
 use stream_reader::{read_market_stream, read_trade_stream};
 
 thread_local! {
@@ -676,18 +680,139 @@ fn compute_one_stream(
     stream_mat
 }
 
-struct SingleDayRaw {
-    codes: Vec<String>,
-    groups: DayGroupMeta,
-    raw_mat: Vec<f32>, // nrow * LAYER1_RAW_COLS (9,648)
+/// 进程内有界 1 日滚动缓存键：`(level2_root, vars_dir, wl_hash, date)`。
+type DayRawCacheKey = (String, String, u64, i64);
+/// 进程内有界 1 日滚动缓存载荷：`Arc<(codes, raw_mat[nrow * LAYER1_RAW_COLS])>`（~197 MB）。
+type DayRawPayload = Arc<(Vec<String>, Vec<f32>)>;
+
+fn day_raw_cache() -> &'static Mutex<Option<(DayRawCacheKey, DayRawPayload)>> {
+    static CACHE: OnceLock<Mutex<Option<(DayRawCacheKey, DayRawPayload)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
 }
 
+fn get_cached_day_raw(key: &DayRawCacheKey) -> Option<DayRawPayload> {
+    if crate::genedp_common::day_cache_disabled() {
+        return None;
+    }
+    let guard = day_raw_cache().lock().ok()?;
+    guard
+        .as_ref()
+        .and_then(|(k, v)| if k == key { Some(Arc::clone(v)) } else { None })
+}
+
+fn put_cached_day_raw(key: DayRawCacheKey, payload: DayRawPayload) {
+    if crate::genedp_common::day_cache_disabled() {
+        return;
+    }
+    if let Ok(mut guard) = day_raw_cache().lock() {
+        *guard = Some((key, payload));
+    }
+}
+
+fn pack_streams_to_raw_mat(nrow: usize, streams: &[Vec<f32>]) -> Vec<f32> {
+    let mut raw_mat = vec![f32::NAN; nrow * LAYER1_RAW_COLS];
+    raw_mat
+        .par_chunks_mut(LAYER1_RAW_COLS)
+        .enumerate()
+        .for_each(|(i, row)| {
+            let src_off = i * N_FEATS_PER_STREAM;
+            for (t_idx, smat) in streams.iter().enumerate() {
+                let dst_off = t_idx * N_FEATS_PER_STREAM;
+                row[dst_off..dst_off + N_FEATS_PER_STREAM]
+                    .copy_from_slice(&smat[src_off..src_off + N_FEATS_PER_STREAM]);
+            }
+        });
+    raw_mat
+}
+
+/// 命中 `prev_date` 滚动缓存时的单日读取与 72 流 MSA 计算路径，与双日合并路径 100% 逐位一致。
+fn compute_single_day_raw(
+    date: i64,
+    codes: Vec<String>,
+) -> std::io::Result<(DayRawPayload, DayGroupMeta)> {
+    let groups = load_day_groups(date, &codes)?;
+    let ds = date.to_string();
+    let ds_bytes = ds.as_bytes();
+    let nrow = codes.len();
+    let mut slab = DaySeqsSlab::new(nrow);
+
+    {
+        let mut bv_it = slab.bar_vols.chunks_exact_mut(TOTAL_BAR_VOLS);
+        let mut sq_it = slab.seqs.chunks_exact_mut(TOTAL_SEQ_BYTES);
+        let mut mt_it = slab.metas.iter_mut();
+        let mut read_tasks: Vec<(usize, &mut [f64], &mut [u8], &mut StockDayMeta)> =
+            Vec::with_capacity(nrow);
+        for i in 0..nrow {
+            read_tasks.push((
+                i,
+                bv_it.next().unwrap(),
+                sq_it.next().unwrap(),
+                mt_it.next().unwrap(),
+            ));
+        }
+
+        read_tasks
+            .par_iter_mut()
+            .for_each(|(idx, bv_out, sq_out, mt_out)| {
+                let idx = *idx;
+                with_stock_scratch(|sc| {
+                    let code = &codes[idx];
+                    let need_cxl = cxl_available_single(code, date);
+                    if read_trade_stream(
+                        code,
+                        date,
+                        ds_bytes,
+                        need_cxl,
+                        &mut sc.trades,
+                        &mut sc.cancels,
+                    )
+                    .is_err()
+                    {
+                        return;
+                    }
+                    let _ = read_market_stream(code, date, ds_bytes, &mut sc.mkt);
+                    **mt_out = build_stock_day_into(code, date, sc, bv_out, sq_out);
+                });
+            });
+    }
+
+    let n_streams = N_WINS * N_STREAMS_PER_WIN;
+    let mut tasks: Vec<(usize, usize, usize, usize, usize)> = Vec::with_capacity(n_streams);
+    let mut t_idx = 0usize;
+    for wi in 0..N_WINS {
+        for ci in 0..N_CLOCKS {
+            let weight = seq_len_of(wi, ci) * std_band_of(wi, ci);
+            for al in 0..N_ALPHAS {
+                tasks.push((t_idx, wi, ci, al, weight));
+                t_idx += 1;
+            }
+        }
+    }
+    tasks.sort_by(|a, b| b.4.cmp(&a.4));
+
+    let results: Vec<(usize, Vec<f32>)> = tasks
+        .par_iter()
+        .map(|&(ti, wi, ci, al, _)| (ti, compute_one_stream(wi, ci, al, nrow, &slab, &groups)))
+        .collect();
+
+    drop(slab);
+
+    let mut streams: Vec<Vec<f32>> = vec![Vec::new(); n_streams];
+    for (ti, smat) in results {
+        streams[ti] = smat;
+    }
+    let raw_mat = pack_streams_to_raw_mat(nrow, &streams);
+
+    Ok((Arc::new((codes, raw_mat)), groups))
+}
+
+/// 未命中 `prev_date` 滚动缓存时的双日交错读取与 144 流联合并行计算路径（零退化）。
 fn compute_both_days_raw(
     root: &str,
     date: i64,
     prev_date: i64,
-) -> std::io::Result<(SingleDayRaw, SingleDayRaw)> {
-    let codes_t = list_whitelisted_codes(root, date)?;
+    codes_t: Vec<String>,
+) -> std::io::Result<(DayRawPayload, DayGroupMeta, DayRawPayload)> {
     let codes_p = list_whitelisted_codes(root, prev_date)?;
     let groups_t = load_day_groups(date, &codes_t)?;
     let groups_p = load_day_groups(prev_date, &codes_p)?;
@@ -794,6 +919,7 @@ fn compute_both_days_raw(
 
     drop(slab_t);
     drop(slab_p);
+    drop(groups_p);
 
     let n_streams = N_WINS * N_STREAMS_PER_WIN;
     let mut streams_t: Vec<Vec<f32>> = vec![Vec::new(); n_streams];
@@ -806,48 +932,15 @@ fn compute_both_days_raw(
         }
     }
 
-    let mut raw_mat_t = vec![f32::NAN; n_t * LAYER1_RAW_COLS];
-    let mut raw_mat_p = vec![f32::NAN; n_p * LAYER1_RAW_COLS];
-    rayon::join(
-        || {
-            raw_mat_t
-                .par_chunks_mut(LAYER1_RAW_COLS)
-                .enumerate()
-                .for_each(|(i, row)| {
-                    let src_off = i * N_FEATS_PER_STREAM;
-                    for (t_idx, smat) in streams_t.iter().enumerate() {
-                        let dst_off = t_idx * N_FEATS_PER_STREAM;
-                        row[dst_off..dst_off + N_FEATS_PER_STREAM]
-                            .copy_from_slice(&smat[src_off..src_off + N_FEATS_PER_STREAM]);
-                    }
-                });
-        },
-        || {
-            raw_mat_p
-                .par_chunks_mut(LAYER1_RAW_COLS)
-                .enumerate()
-                .for_each(|(i, row)| {
-                    let src_off = i * N_FEATS_PER_STREAM;
-                    for (t_idx, smat) in streams_p.iter().enumerate() {
-                        let dst_off = t_idx * N_FEATS_PER_STREAM;
-                        row[dst_off..dst_off + N_FEATS_PER_STREAM]
-                            .copy_from_slice(&smat[src_off..src_off + N_FEATS_PER_STREAM]);
-                    }
-                });
-        },
+    let (raw_mat_t, raw_mat_p) = rayon::join(
+        || pack_streams_to_raw_mat(n_t, &streams_t),
+        || pack_streams_to_raw_mat(n_p, &streams_p),
     );
 
     Ok((
-        SingleDayRaw {
-            codes: codes_t,
-            groups: groups_t,
-            raw_mat: raw_mat_t,
-        },
-        SingleDayRaw {
-            codes: codes_p,
-            groups: groups_p,
-            raw_mat: raw_mat_p,
-        },
+        Arc::new((codes_t, raw_mat_t)),
+        groups_t,
+        Arc::new((codes_p, raw_mat_p)),
     ))
 }
 
@@ -886,7 +979,7 @@ fn compute_group_pct_rank(col: &[f32], group: &[i32], n_groups: usize, out: &mut
 
 /// 核心唯一真相源：读当日及前一日全市场 Level2 逐笔（含撤单）+ 盘口、申万一级行业、流通市值与换手率，
 /// 计算全部 31,248 个多序列比对因子并返回按代码升序、行优先展平 `(codes, vals)`。
-/// 使用当前 rayon 线程池并行（绝不在内部自建线程池）。
+/// 使用当前 rayon 线程池并行（绝不在内部自建线程池）；连续交易日自动命中进程内有界 1 日滚动缓存。
 pub fn compute_genedp_d07_msa_full(date: i64) -> std::io::Result<(Vec<String>, Vec<f32>)> {
     let prev_date = crate::genedp_common::prev_level2_date(date).ok_or_else(|| {
         crate::genedp_common::invalid(format!(
@@ -894,15 +987,34 @@ pub fn compute_genedp_d07_msa_full(date: i64) -> std::io::Result<(Vec<String>, V
         ))
     })?;
     let root = crate::genedp_common::level2_root_string();
+    let vars_dir = crate::data_paths::vars_root().to_string_lossy().into_owned();
+    let (codes_t, wl_hash) = list_whitelisted_codes_with_hash(&root, date)?;
 
-    let (today, prev) = compute_both_days_raw(&root, date, prev_date)?;
-    let nrow = today.codes.len();
+    let cache_disabled = crate::genedp_common::day_cache_disabled();
+    let prev_key: DayRawCacheKey = (root.clone(), vars_dir.clone(), wl_hash, prev_date);
+    let cached_prev = if cache_disabled {
+        None
+    } else {
+        get_cached_day_raw(&prev_key)
+    };
 
-    // prev.codes 严格升序，二分查找定位前一日行号（零额外容器分配，语义与映射表完全一致）
-    let prev_row_of: Vec<Option<usize>> = today
-        .codes
+    let (today_payload, today_groups, prev_payload) = if let Some(prev_hit) = cached_prev {
+        let (today_p, today_g) = compute_single_day_raw(date, codes_t)?;
+        (today_p, today_g, prev_hit)
+    } else {
+        compute_both_days_raw(&root, date, prev_date, codes_t)?
+    };
+
+    let today_codes = &today_payload.0;
+    let today_raw_mat = &today_payload.1;
+    let prev_codes = &prev_payload.0;
+    let prev_raw_mat = &prev_payload.1;
+    let nrow = today_codes.len();
+
+    // prev_codes 严格升序，二分查找定位前一日行号（零额外容器分配，语义与映射表完全一致）
+    let prev_row_of: Vec<Option<usize>> = today_codes
         .iter()
-        .map(|c| prev.codes.binary_search(c).ok())
+        .map(|c| prev_codes.binary_search(c).ok())
         .collect();
 
     // 预计算第三层：2,304 列组内百分比排名（按列并行）
@@ -924,13 +1036,13 @@ pub fn compute_genedp_d07_msa_full(date: i64) -> std::io::Result<(Vec<String>, V
         .par_iter()
         .map(|&(raw_col, gk)| {
             let col: Vec<f32> = (0..nrow)
-                .map(|r| today.raw_mat[r * LAYER1_RAW_COLS + raw_col])
+                .map(|r| today_raw_mat[r * LAYER1_RAW_COLS + raw_col])
                 .collect();
             let mut out = vec![f32::NAN; nrow];
             match gk {
-                0 => compute_group_pct_rank(&col, &today.groups.ind_grp, 31, &mut out),
-                1 => compute_group_pct_rank(&col, &today.groups.cap_grp, 10, &mut out),
-                _ => compute_group_pct_rank(&col, &today.groups.turn_grp, 10, &mut out),
+                0 => compute_group_pct_rank(&col, &today_groups.ind_grp, 31, &mut out),
+                1 => compute_group_pct_rank(&col, &today_groups.cap_grp, 10, &mut out),
+                _ => compute_group_pct_rank(&col, &today_groups.turn_grp, 10, &mut out),
             }
             out
         })
@@ -942,7 +1054,7 @@ pub fn compute_genedp_d07_msa_full(date: i64) -> std::io::Result<(Vec<String>, V
         .par_chunks_mut(N_FACTORS)
         .enumerate()
         .for_each(|(r, dst)| {
-            let raw_row = &today.raw_mat[r * LAYER1_RAW_COLS..(r + 1) * LAYER1_RAW_COLS];
+            let raw_row = &today_raw_mat[r * LAYER1_RAW_COLS..(r + 1) * LAYER1_RAW_COLS];
             // 第一层：0..9648
             dst[..LAYER1_RAW_COLS].copy_from_slice(raw_row);
 
@@ -965,15 +1077,29 @@ pub fn compute_genedp_d07_msa_full(date: i64) -> std::io::Result<(Vec<String>, V
 
             // 第四层：21600..31248 跨日变化 (today - prev_day)
             if let Some(pr) = prev_row_of[r] {
-                let prow = &prev.raw_mat[pr * LAYER1_RAW_COLS..(pr + 1) * LAYER1_RAW_COLS];
+                let prow = &prev_raw_mat[pr * LAYER1_RAW_COLS..(pr + 1) * LAYER1_RAW_COLS];
                 for c in 0..LAYER1_RAW_COLS {
                     dst[off + c] = raw_row[c] - prow[c];
                 }
             }
         });
 
+    drop(prev_payload);
+    drop(today_groups);
+
+    let out_codes = if !cache_disabled {
+        let codes_out = today_payload.0.clone();
+        put_cached_day_raw((root, vars_dir, wl_hash, date), today_payload);
+        codes_out
+    } else {
+        match Arc::try_unwrap(today_payload) {
+            Ok((codes_out, _raw_mat)) => codes_out,
+            Err(arc) => arc.0.clone(),
+        }
+    };
+
     debug_assert_eq!(full_mat.len(), nrow * N_FACTORS);
-    Ok((today.codes, full_mat))
+    Ok((out_codes, full_mat))
 }
 
 /// 单日全市场调试入口（50 线程）：返回 `(codes, vals)`，每股 `N_FACTORS` (31,248) 列。
@@ -1037,6 +1163,34 @@ mod tests {
         assert_eq!(msa::SYM_TBL[0][0], 1);
         for x in 1..msa::ALPHA_CARD {
             assert_eq!(msa::SYM_TBL[x][x], 4);
+        }
+    }
+
+    #[test]
+    fn day_raw_cache_bounded_single_entry() {
+        if crate::genedp_common::day_cache_disabled() {
+            return;
+        }
+        let k1: DayRawCacheKey = ("r1".into(), "v1".into(), 11, 20241230);
+        let k2: DayRawCacheKey = ("r1".into(), "v1".into(), 11, 20241231);
+        let k_other_wl: DayRawCacheKey = ("r1".into(), "v1".into(), 22, 20241231);
+        let p1 = Arc::new((vec!["000001".into()], vec![1.0f32]));
+        let p2 = Arc::new((vec!["000001".into()], vec![2.0f32]));
+
+        put_cached_day_raw(k1.clone(), Arc::clone(&p1));
+        assert!(get_cached_day_raw(&k1).is_some());
+        assert!(get_cached_day_raw(&k2).is_none());
+
+        // 写入新日后严格覆盖旧日（有界最多 1 条），旧日键失效且不同 wl_hash 不串命
+        put_cached_day_raw(k2.clone(), Arc::clone(&p2));
+        assert!(get_cached_day_raw(&k1).is_none());
+        assert!(get_cached_day_raw(&k_other_wl).is_none());
+        let hit = get_cached_day_raw(&k2).expect("新日应命中");
+        assert_eq!(hit.1, vec![2.0f32]);
+
+        // 清理测试条目
+        if let Ok(mut guard) = day_raw_cache().lock() {
+            *guard = None;
         }
     }
 }

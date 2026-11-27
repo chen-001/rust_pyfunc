@@ -12,7 +12,7 @@
 //! - 每线程编码工作区经 `rayon::for_each_init` 承载并在批读结束后立即释放，无 TLS 常驻大缓冲，单函数栈帧 < 4 KB。
 
 use super::csv_scan::{find_byte, find_commas_up_to};
-use super::data_io::{cxl_available, present_whitelisted_stocks, Whitelist};
+use super::data_io::{cxl_available_with_flags, present_whitelisted_stocks, Whitelist};
 use super::reader::{
     read_market_fast_inner, read_trade_fast_inner, with_market_csv_chunks,
     with_transaction_csv_chunks, MarketRecord, TradeRecord,
@@ -1703,7 +1703,8 @@ fn compact_day_snap(
 pub fn build_day_snap(
     wl: &Whitelist,
     date: i64,
-    earliest_date: i64,
+    sh_cxl_on: bool,
+    sz_cxl_on: bool,
 ) -> Result<MarketDaySnap, String> {
     let present = present_whitelisted_stocks(wl, date, "transaction")?;
     let n_pres = present.len();
@@ -1716,7 +1717,7 @@ pub fn build_day_snap(
         .enumerate()
         .for_each_init(StockEncodeWork::new, |work, (idx, (slot, ok_flag))| {
             let (_, ref code) = present[idx];
-            let need_cxl = cxl_available(code, earliest_date, date);
+            let need_cxl = cxl_available_with_flags(code, sh_cxl_on, sz_cxl_on);
             if build_stock_day_snap_into(code, date, need_cxl, slot, work) {
                 *ok_flag = 1;
             }
@@ -1725,13 +1726,17 @@ pub fn build_day_snap(
     Ok(compact_day_snap(date, &present, &valid_flags, seq_buf))
 }
 
-/// 批量并行构建多个历史交易日快照（合并为单一 ~25,500 股扁平并行任务池，无单股堆分配，任务结束即释放工作区）。
+/// 批量并行构建未命中缓存的历史交易日快照（合并为单一扁平并行任务池，无单股堆分配，任务结束即释放工作区）。
 pub fn build_hist_snaps_batch(
     wl: &Whitelist,
-    hist_days: &[i64],
+    miss_days: &[i64],
     target_date: i64,
+    sh_cxl_on: bool,
+    sz_cxl_on: bool,
 ) -> Result<Vec<MarketDaySnap>, String> {
-    let earliest_date = hist_days[0];
+    if miss_days.is_empty() {
+        return Ok(Vec::new());
+    }
 
     struct DayPlan {
         date: i64,
@@ -1739,9 +1744,9 @@ pub fn build_hist_snaps_batch(
         seq_buf: Vec<u8>,
         valid_flags: Vec<u8>,
     }
-    let mut plans: Vec<DayPlan> = Vec::with_capacity(hist_days.len());
+    let mut plans: Vec<DayPlan> = Vec::with_capacity(miss_days.len());
 
-    for &hd in hist_days {
+    for &hd in miss_days {
         assert!(hd < target_date, "零前视断言失败: 历史日 {hd} >= 目标日 {target_date}");
         let present = present_whitelisted_stocks(wl, hd, "transaction")?;
         let n_pres = present.len();
@@ -1769,7 +1774,7 @@ pub fn build_hist_snaps_batch(
     flat_items.into_par_iter().for_each_init(
         StockEncodeWork::new,
         |work, (code, date, slot, ok_flag)| {
-            let need_cxl = cxl_available(code, earliest_date, target_date);
+            let need_cxl = cxl_available_with_flags(code, sh_cxl_on, sz_cxl_on);
             if build_stock_day_snap_into(code, date, need_cxl, slot, work) {
                 *ok_flag = 1;
             }

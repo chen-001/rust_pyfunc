@@ -31,6 +31,7 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const N_SCENES: usize = 4;
 const SCENE_NAMES: [&str; N_SCENES] = ["ampm", "d2d", "ind", "adj"];
@@ -882,6 +883,63 @@ fn compute_cap_deciles(prev_mv: &[f64]) -> Vec<usize> {
     out
 }
 
+type DayCacheKey = (String, u64, i64);
+type DayCacheVal = Arc<(Vec<String>, StockDayBank)>;
+type DayCacheSlot = Option<(DayCacheKey, DayCacheVal)>;
+
+/// 进程内有界 1 日滚动内存缓存（键 = `(level2_root, whitelist_hash, date)`）。
+/// 配合 `factor_pipeline` 升序成块派发，连续交易日复用昨日已算好的 `StockDayBank` 省去 50% Level2 读盘与编码。
+/// 单条容量约 ~42.4 KB/股（5,100 股 ≈ 206 MiB，5,500 股 ≈ 222 MiB），写入新日时直接覆盖释放旧日。
+fn day_bank_cache() -> &'static Mutex<DayCacheSlot> {
+    static CACHE: OnceLock<Mutex<DayCacheSlot>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn get_cached_day_bank(key: &DayCacheKey) -> Option<DayCacheVal> {
+    if crate::genedp_common::day_cache_disabled() {
+        return None;
+    }
+    let guard = day_bank_cache().lock().ok()?;
+    match &*guard {
+        Some((k, v)) if k == key => Some(Arc::clone(v)),
+        _ => None,
+    }
+}
+
+fn put_cached_day_bank(key: DayCacheKey, val: DayCacheVal) {
+    if crate::genedp_common::day_cache_disabled() {
+        return;
+    }
+    if let Ok(mut guard) = day_bank_cache().lock() {
+        *guard = Some((key, val));
+    }
+}
+
+/// 核对昨日作为当日编码时的撤单门禁与今日所需昨日撤单门禁是否完全一致。
+/// `cxl_available_on(code, d)` 对所有市场板块随日期单调非降，故只要 `prev_date < date` 即恒成立；
+/// 显式逐股核对可保证即使未来门禁变化也绝不误复用。
+#[inline]
+fn prev_cxl_cache_compatible(code: &str, date: i64, prev_date: i64) -> bool {
+    let as_cur_on_prev = cxl_available_on(code, prev_date);
+    let as_prev_for_cur = cxl_available_on(code, date) && as_cur_on_prev;
+    as_cur_on_prev == as_prev_for_cur
+}
+
+enum PrevBank {
+    Borrowed(DayCacheVal),
+    Owned(StockDayBank),
+}
+
+impl PrevBank {
+    #[inline]
+    fn as_bank(&self) -> &StockDayBank {
+        match self {
+            PrevBank::Borrowed(arc) => &arc.1,
+            PrevBank::Owned(bank) => bank,
+        }
+    }
+}
+
 /// 核心唯一真相源：读当日与前一日全市场 Level2、申万一级行业与前日流通市值 → 编码 → 共识 → DP 特征 → 组内变换。
 /// 返回 `(codes, vals)`，其中 `vals` 为行优先展平、每股 `N_FACTORS = 22,464` 列。使用当前 rayon 线程池并行。
 pub fn compute_genedp_d14_ts_tv_full(date: i64) -> std::io::Result<(Vec<String>, Vec<f32>)> {
@@ -892,7 +950,7 @@ pub fn compute_genedp_d14_ts_tv_full(date: i64) -> std::io::Result<(Vec<String>,
     })?;
     let root = crate::genedp_common::level2_root_string();
     let sym_map = crate::data_paths::basic_info_path("symbol_map.csv");
-    let (codes, _, _) =
+    let (codes, _, wl_hash) =
         crate::genedp_common::stock_codes_whitelisted(&root, &sym_map, date, "transaction")
             .map_err(crate::genedp_common::invalid)?;
     if codes.is_empty() {
@@ -927,48 +985,136 @@ pub fn compute_genedp_d14_ts_tv_full(date: i64) -> std::io::Result<(Vec<String>,
         .collect();
     let cap_deciles = compute_cap_deciles(&prev_mv);
 
-    // 并行读取当日与前一日全市场 Level2 并就地编码写入预触页连续仓库（2N 交错无锁派发）
+    // 尝试命中进程内 1 日滚动缓存（键 = (root, wl_hash, prev_date)）
     let n_codes = codes.len();
-    let total_tasks = 2 * n_codes;
-
-    let mut cur_days = StockDayBank::new(n_codes);
-    let mut prev_days = StockDayBank::new(n_codes);
-    let cur_writer = cur_days.writer();
-    let prev_writer = prev_days.writer();
-
     let n_workers = rayon::current_num_threads();
-    let cursor = AtomicUsize::new(0);
+    let mut cur_days = StockDayBank::new(n_codes);
+    let cur_writer = cur_days.writer();
 
-    (0..n_workers).into_par_iter().for_each(|_| {
-        let cw = cur_writer;
-        let pw = prev_writer;
-        loop {
-            let pos = cursor.fetch_add(1, Ordering::Relaxed);
-            if pos >= total_tasks {
-                break;
+    let prev_cache_key = (root.clone(), wl_hash, prev_date);
+    let prev_days: PrevBank = if let Some(cached_prev) = get_cached_day_bank(&prev_cache_key) {
+        let cached_codes = &cached_prev.0;
+        let can_zero_copy = cached_codes == &codes
+            && codes
+                .iter()
+                .all(|c| prev_cxl_cache_compatible(c, date, prev_date));
+
+        if can_zero_copy {
+            // 极速快路径：零拷贝直接借用昨日 StockDayBank，仅并行读算当日 n_codes 只股票
+            let cursor = AtomicUsize::new(0);
+            (0..n_workers).into_par_iter().for_each(|_| {
+                let cw = cur_writer;
+                loop {
+                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                    if idx >= n_codes {
+                        break;
+                    }
+                    let c = &codes[idx];
+                    let allow_cxl = cxl_available_on(c, date);
+                    unsafe {
+                        cw.write_stock(idx, c, date, allow_cxl, false);
+                    }
+                }
+            });
+            PrevBank::Borrowed(cached_prev)
+        } else {
+            // 对齐路径：按升序 codes 二分映射拷贝命中槽位，仅对极少数未命中或门禁差异股回退读盘
+            let mut prev_bank = StockDayBank::new(n_codes);
+            let prev_writer = prev_bank.writer();
+            let mut missing_prev: Vec<usize> = Vec::new();
+            let mut map_src: Vec<Option<usize>> = Vec::with_capacity(n_codes);
+            for (idx, c) in codes.iter().enumerate() {
+                if prev_cxl_cache_compatible(c, date, prev_date) {
+                    if let Ok(src_idx) = cached_codes.binary_search(c) {
+                        map_src.push(Some(src_idx));
+                        continue;
+                    }
+                }
+                map_src.push(None);
+                missing_prev.push(idx);
             }
-            let idx = pos >> 1;
-            let is_prev = (pos & 1) == 1;
-            let c = &codes[idx];
-            let d = if is_prev { prev_date } else { date };
-            let allow_cxl = if is_prev {
-                cxl_available_on(c, date) && cxl_available_on(c, prev_date)
-            } else {
-                cxl_available_on(c, date)
-            };
-            unsafe {
-                if is_prev {
-                    pw.write_stock(idx, c, d, allow_cxl, true);
+
+            // 并行整槽内存拷贝已命中的昨日股票
+            (0..n_codes).into_par_iter().for_each(|idx| {
+                if let Some(src_idx) = map_src[idx] {
+                    unsafe {
+                        prev_writer.copy_slot_from(idx, &cached_prev.1, src_idx);
+                    }
+                }
+            });
+            drop(cached_prev);
+
+            // 动态负载均衡派发：当日全部 n_codes + 极少数昨日未命中股
+            let total_io = n_codes + missing_prev.len();
+            let cursor = AtomicUsize::new(0);
+            (0..n_workers).into_par_iter().for_each(|_| {
+                let cw = cur_writer;
+                let pw = prev_writer;
+                loop {
+                    let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                    if pos >= total_io {
+                        break;
+                    }
+                    if pos < n_codes {
+                        let idx = pos;
+                        let c = &codes[idx];
+                        let allow_cxl = cxl_available_on(c, date);
+                        unsafe {
+                            cw.write_stock(idx, c, date, allow_cxl, false);
+                        }
+                    } else {
+                        let idx = missing_prev[pos - n_codes];
+                        let c = &codes[idx];
+                        let allow_cxl =
+                            cxl_available_on(c, date) && cxl_available_on(c, prev_date);
+                        unsafe {
+                            pw.write_stock(idx, c, prev_date, allow_cxl, true);
+                        }
+                    }
+                }
+            });
+            PrevBank::Owned(prev_bank)
+        }
+    } else {
+        // 冷读路径（首日或禁用缓存）：2N 交错无锁派发同时读取当日与前一日全市场 Level2
+        let total_tasks = 2 * n_codes;
+        let mut prev_bank = StockDayBank::new(n_codes);
+        let prev_writer = prev_bank.writer();
+        let cursor = AtomicUsize::new(0);
+
+        (0..n_workers).into_par_iter().for_each(|_| {
+            let cw = cur_writer;
+            let pw = prev_writer;
+            loop {
+                let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                if pos >= total_tasks {
+                    break;
+                }
+                let idx = pos >> 1;
+                let is_prev = (pos & 1) == 1;
+                let c = &codes[idx];
+                let d = if is_prev { prev_date } else { date };
+                let allow_cxl = if is_prev {
+                    cxl_available_on(c, date) && cxl_available_on(c, prev_date)
                 } else {
-                    cw.write_stock(idx, c, d, allow_cxl, false);
+                    cxl_available_on(c, date)
+                };
+                unsafe {
+                    if is_prev {
+                        pw.write_stock(idx, c, d, allow_cxl, true);
+                    } else {
+                        cw.write_stock(idx, c, d, allow_cxl, false);
+                    }
                 }
             }
-        }
-    });
+        });
+        PrevBank::Owned(prev_bank)
+    };
 
     // 构建当日全部 9 组 + 前一日仅 d1_ 所需的 4 组申万一级行业共识序列（单层扁平并行 + 21KB 栈 L1 投票）
+    let prev_ref = prev_days.as_bank();
     let (cons_cur, cons_prev) =
-        build_all_consensus_parallel(&cur_days, &prev_days, &ind_ids, &weights);
+        build_all_consensus_parallel(&cur_days, prev_ref, &ind_ids, &weights);
 
     // 释放编码大 TLS 缓冲，降低后续 DP 阶段与长驻 worker 峰值 RSS
     rayon::broadcast(|_| {
@@ -1000,7 +1146,7 @@ pub fn compute_genedp_d14_ts_tv_full(date: i64) -> std::io::Result<(Vec<String>,
                 prev_date,
                 &ind_ids,
                 &cur_days,
-                &prev_days,
+                prev_ref,
                 &cons_cur,
                 &cons_prev,
                 &specs,
@@ -1010,6 +1156,16 @@ pub fn compute_genedp_d14_ts_tv_full(date: i64) -> std::io::Result<(Vec<String>,
         });
     unsafe {
         mat.set_len(total_elems);
+    }
+
+    // 释放共识与昨日仓库，并将当日 StockDayBank 零克隆移入有界 1 日滚动缓存（同时覆盖释放旧日缓存）
+    drop(cons_cur);
+    drop(cons_prev);
+    drop(prev_days);
+    if !crate::genedp_common::day_cache_disabled() {
+        put_cached_day_bank((root, wl_hash, date), Arc::new((codes.clone(), cur_days)));
+    } else {
+        drop(cur_days);
     }
 
     fill_cross_section_group_transforms(&mut mat, n_codes, &ind_ids, &cap_deciles);

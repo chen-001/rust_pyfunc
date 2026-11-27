@@ -14,12 +14,13 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Whitelist {
     pub codes: Arc<Vec<String>>,
+    pub hash: u64,
 }
 
 pub fn load_whitelist() -> Result<Whitelist, String> {
     let sym_path = crate::data_paths::basic_info_path("symbol_map.csv");
-    let (codes, _hash) = crate::genedp_common::load_symbol_whitelist(&sym_path)?;
-    Ok(Whitelist { codes })
+    let (codes, hash) = crate::genedp_common::load_symbol_whitelist(&sym_path)?;
+    Ok(Whitelist { codes, hash })
 }
 
 /// 单次扫描目录，返回当日存在于 `subdir` 且属于 `Whitelist` 的 `(sid, code)` 升序列表。
@@ -84,6 +85,25 @@ pub fn cxl_available(code: &str, earliest_date: i64, target_date: i64) -> bool {
         _ => i64::MAX,
     };
     earliest_date >= start && target_date >= start
+}
+
+/// 计算窗口 `(earliest_date, target_date)` 下的沪/深撤单启用标志 `(sh_cxl_on, sz_cxl_on)`。
+/// 单日 `MarketDaySnap` 编码的跨日条件分支完全由该二元组决定；纳入缓存键即可保证临界日 100% 逐位一致。
+#[inline]
+pub fn cxl_mode_flags(earliest_date: i64, target_date: i64) -> (bool, bool) {
+    let sh_cxl_on = earliest_date >= 20211105 && target_date >= 20211105;
+    let sz_cxl_on = earliest_date >= 20160104 && target_date >= 20160104;
+    (sh_cxl_on, sz_cxl_on)
+}
+
+/// 按已解析的 `(sh_cxl_on, sz_cxl_on)` 标志判断单只股票是否启用撤单编码（与 `cxl_available` 逐位等价）。
+#[inline]
+pub fn cxl_available_with_flags(code: &str, sh_cxl_on: bool, sz_cxl_on: bool) -> bool {
+    match code.as_bytes().first().copied().unwrap_or(0) {
+        b'6' => sh_cxl_on,
+        b'0' | b'3' => sz_cxl_on,
+        _ => false,
+    }
 }
 
 /// 严格截至 `prev_1_date < target_date` 的日频先验上下文（绝不读取 `>= target_date` 的任何行！）

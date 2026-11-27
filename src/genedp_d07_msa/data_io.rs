@@ -5,11 +5,14 @@
 use hdf5_metno as hdf5;
 use std::collections::HashMap;
 
-/// 严格按 `symbol_map.csv` 白名单枚举当日有效 A 股代码（严格升序）。
+/// 严格按 `symbol_map.csv` 白名单枚举当日有效 A 股代码（严格升序）并返回白名单内容哈希。
 /// 白名单缺失、损坏、含非法代码或交集为空时立即返回错误，绝不静默降级。
-pub fn list_whitelisted_codes(root: &str, date: i64) -> std::io::Result<Vec<String>> {
+pub fn list_whitelisted_codes_with_hash(
+    root: &str,
+    date: i64,
+) -> std::io::Result<(Vec<String>, u64)> {
     let sym_map = crate::data_paths::basic_info_path("symbol_map.csv");
-    let (codes, _, _) =
+    let (codes, _, wl_hash) =
         crate::genedp_common::stock_codes_whitelisted(root, &sym_map, date, "transaction")
             .map_err(crate::genedp_common::invalid)?;
     if codes.is_empty() {
@@ -17,7 +20,13 @@ pub fn list_whitelisted_codes(root: &str, date: i64) -> std::io::Result<Vec<Stri
             "日期 {date} 白名单过滤后股票数为 0"
         )));
     }
-    Ok(codes)
+    Ok((codes, wl_hash))
+}
+
+/// 严格按 `symbol_map.csv` 白名单枚举当日有效 A 股代码（严格升序）。
+/// 白名单缺失、损坏、含非法代码或交集为空时立即返回错误，绝不静默降级。
+pub fn list_whitelisted_codes(root: &str, date: i64) -> std::io::Result<Vec<String>> {
+    list_whitelisted_codes_with_hash(root, date).map(|(codes, _)| codes)
 }
 
 /// 从 `{vars_root}/{subdir}/{field}.h5` 读取 `<= date` 最近一行，并按 `codes` 顺序对齐。
