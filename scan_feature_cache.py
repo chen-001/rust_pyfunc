@@ -19,6 +19,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from datetime import datetime
+import errno
 import gc
 import hashlib
 import json
@@ -230,28 +231,128 @@ def find_existing_cache_dir(
     return None, None, False
 
 
-def _write_array_nocache(fpath: Path, arr: np.ndarray, chunk_bytes: int = 64 * 1024 * 1024) -> int:
-    """分块顺序落盘并定期释放 OS 页缓存，防止 100~250 GiB 缓存写出时撑爆 cgroup 文件缓存额度。"""
+_NETWORK_FS_MAGICS = (0x6969, 0xFF534D42, 0xFE534D42)  # NFS / CIFS / SMB2，与 src/storage_policy.rs 一致
+_SYNC_FILE_RANGE_WAIT_BEFORE = 1
+_SYNC_FILE_RANGE_WRITE = 2
+
+
+class _StatFS(ctypes.Structure):
+    # Linux x86_64/arm64 struct statfs 首字段为 __fsword_t f_type (c_long)，保留充裕填充位避免越界
+    _fields_ = [("f_type", ctypes.c_long), ("_pad", ctypes.c_byte * 248)]
+
+
+def _init_linux_io_funcs():
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+    except Exception:
+        return None, None
+    statfs_fn = getattr(libc, "statfs", None)
+    if statfs_fn is not None:
+        statfs_fn.argtypes = [ctypes.c_char_p, ctypes.POINTER(_StatFS)]
+        statfs_fn.restype = ctypes.c_int
+    sfr_fn = getattr(libc, "sync_file_range", None)
+    if sfr_fn is not None:
+        sfr_fn.argtypes = [ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_uint]
+        sfr_fn.restype = ctypes.c_int
+    return statfs_fn, sfr_fn
+
+
+_LIBC_STATFS, _LIBC_SYNC_FILE_RANGE = _init_linux_io_funcs()
+
+
+def _is_network_fs(path: Path) -> bool:
+    """检测路径所在真实挂载文件系统是否为网络盘（statfs 判 0x6969 / 0xff534d42 / 0xfe534d42，与 storage_policy.rs 一致）。"""
+    if _LIBC_STATFS is None:
+        return False
+    existing = Path(path)
+    while not existing.exists():
+        parent = existing.parent
+        if parent == existing:
+            existing = Path(".")
+            break
+        existing = parent
+    st = _StatFS()
+    try:
+        rc = _LIBC_STATFS(os.fsencode(str(existing)), ctypes.byref(st))
+    except OSError:
+        return False
+    if rc != 0:
+        return False
+    f_type = int(st.f_type) & 0xFFFFFFFFFFFFFFFF
+    return f_type in _NETWORK_FS_MAGICS
+
+
+def _write_array_nocache(
+    fpath: Path,
+    arr: np.ndarray,
+    chunk_bytes: int = 64 * 1024 * 1024,
+    *,
+    is_network: bool | None = None,
+) -> int:
+    """分块顺序落盘并及时释放 OS 页缓存，防止大体积缓存写出时撑爆 cgroup 文件缓存额度。
+
+    - 网络盘（NFS/SMB）：保持每 64 MiB `fdatasync` + `POSIX_FADV_DONTNEED`，严守 NAS 同步步长红线；
+    - 本地盘（如 /hdd Btrfs）：严禁每 64 MiB 触发 Btrfs 全局事务提交；改为每 256 MiB 调非阻塞
+      `sync_file_range(WRITE)` 并对前一段执行 `WAIT_BEFORE` + `POSIX_FADV_DONTNEED`（单文件页缓存稳控 <= 512 MiB），
+      仅在单文件写完末尾调 1 次 `fdatasync` + `POSIX_FADV_DONTNEED`。
+    """
     mv = memoryview(np.ascontiguousarray(arr)).cast("B")
     total = len(mv)
+    net_fs = _is_network_fs(fpath) if is_network is None else bool(is_network)
     fd = os.open(fpath, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o664)
     try:
-        off = 0
-        while off < total:
-            end = min(total, off + chunk_bytes)
-            sub = mv[off:end]
-            pos = 0
-            while pos < len(sub):
-                n = os.write(fd, sub[pos:])
-                if n <= 0:
-                    raise OSError(f"写入缓存文件中断: {fpath} offset={off + pos}")
-                pos += n
+        if net_fs:
+            off = 0
+            while off < total:
+                end = min(total, off + chunk_bytes)
+                sub = mv[off:end]
+                pos = 0
+                while pos < len(sub):
+                    n = os.write(fd, sub[pos:])
+                    if n <= 0:
+                        raise OSError(f"写入缓存文件中断: {fpath} offset={off + pos}")
+                    pos += n
+                try:
+                    os.fdatasync(fd)
+                    os.posix_fadvise(fd, off, end - off, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
+                off = end
+        else:
+            win_bytes = 256 * 1024 * 1024
+            off = 0
+            prev_off = 0
+            prev_len = 0
+            while off < total:
+                end = min(total, off + win_bytes)
+                seg_len = end - off
+                sub = mv[off:end]
+                pos = 0
+                while pos < len(sub):
+                    n = os.write(fd, sub[pos:])
+                    if n <= 0:
+                        raise OSError(f"写入缓存文件中断: {fpath} offset={off + pos}")
+                    pos += n
+                if _LIBC_SYNC_FILE_RANGE is not None:
+                    _LIBC_SYNC_FILE_RANGE(fd, off, seg_len, _SYNC_FILE_RANGE_WRITE)
+                    if prev_len > 0:
+                        _LIBC_SYNC_FILE_RANGE(fd, prev_off, prev_len, _SYNC_FILE_RANGE_WAIT_BEFORE)
+                        try:
+                            os.posix_fadvise(fd, prev_off, prev_len, os.POSIX_FADV_DONTNEED)
+                        except OSError:
+                            pass
+                prev_off = off
+                prev_len = seg_len
+                off = end
             try:
                 os.fdatasync(fd)
-                os.posix_fadvise(fd, off, end - off, os.POSIX_FADV_DONTNEED)
+            except OSError as exc:
+                if exc.errno not in (errno.EINVAL, errno.EROFS, errno.ENOSYS):
+                    raise
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
             except OSError:
                 pass
-            off = end
     finally:
         os.close(fd)
     return total
@@ -269,7 +370,11 @@ def save_scan_cache(
     """原子化落盘 Stage 1 扫描数组（原始二进制，不污染页缓存，支持后续秒级 memmap 或顺序加载）。"""
     _check_not_home_path(cache_root)
     cache_root.mkdir(parents=True, exist_ok=True)
-    need_bytes = sum(int(np.ascontiguousarray(a, dtype=np.dtype(ARRAY_DTYPES[k])).nbytes) for k, a in arrays.items() if a is not None and k in ARRAY_DTYPES)
+    need_bytes = sum(
+        int(a.size) * int(np.dtype(ARRAY_DTYPES[k]).itemsize)
+        for k, a in arrays.items()
+        if a is not None and k in ARRAY_DTYPES
+    )
     free_gib = shutil.disk_usage(cache_root).free / (1024**3)
     need_gib = need_bytes / (1024**3)
     if free_gib - need_gib < min_free_gib:
@@ -283,9 +388,12 @@ def save_scan_cache(
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
     t0 = time.perf_counter()
+    is_net = _is_network_fs(cache_root)
     arr_meta: dict[str, dict] = {}
     tot_bytes = 0
     try:
+        ordered_keys: list[str] = []
+        write_items: list[tuple[str, np.ndarray, str, Path]] = []
         for k, arr in arrays.items():
             if arr is None:
                 continue
@@ -294,15 +402,39 @@ def save_scan_cache(
             a = np.ascontiguousarray(arr, dtype=np.dtype(ARRAY_DTYPES[k]))
             fname = f"{k}.bin"
             fpath = tmp_dir / fname
-            sz = _write_array_nocache(fpath, a)
-            assert os.path.getsize(fpath) == sz, f"写入长度校验失败: {fpath}"
-            arr_meta[k] = {
-                "file": fname,
-                "dtype": str(a.dtype),
-                "shape": [int(x) for x in a.shape],
-                "nbytes": sz,
+            ordered_keys.append(k)
+            write_items.append((k, a, fname, fpath))
+
+        def _write_one(item: tuple[str, np.ndarray, str, Path]) -> tuple[str, dict, int]:
+            k_i, a_i, fname_i, fpath_i = item
+            sz_i = _write_array_nocache(fpath_i, a_i, is_network=is_net)
+            assert os.path.getsize(fpath_i) == sz_i, f"写入长度校验失败: {fpath_i}"
+            meta_i = {
+                "file": fname_i,
+                "dtype": str(a_i.dtype),
+                "shape": [int(x) for x in a_i.shape],
+                "nbytes": sz_i,
             }
-            tot_bytes += sz
+            return k_i, meta_i, sz_i
+
+        results_map: dict[str, tuple[dict, int]] = {}
+        if not is_net and len(write_items) > 1:
+            # 本地盘并发写出（按体积降序调度，避免大文件拖尾；保持 3 路写流兼顾机械盘带宽与低页缓存）
+            sched_items = sorted(write_items, key=lambda x: int(x[1].nbytes), reverse=True)
+            with ThreadPoolExecutor(max_workers=min(3, len(sched_items))) as ex:
+                futs = [ex.submit(_write_one, it) for it in sched_items]
+                for fut in futs:
+                    k_r, meta_r, sz_r = fut.result()
+                    results_map[k_r] = (meta_r, sz_r)
+        else:
+            for it in write_items:
+                k_r, meta_r, sz_r = _write_one(it)
+                results_map[k_r] = (meta_r, sz_r)
+
+        for k in ordered_keys:
+            meta_r, sz_r = results_map[k]
+            arr_meta[k] = meta_r
+            tot_bytes += sz_r
 
         meta_out = {
             **spec,

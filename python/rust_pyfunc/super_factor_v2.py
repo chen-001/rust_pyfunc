@@ -18,6 +18,7 @@ import gc
 import math
 import os
 from pathlib import Path
+import threading
 import time
 from typing import Callable, Iterable
 
@@ -62,6 +63,49 @@ from .super_factor import (
 )
 
 SQRT_12 = np.float32(math.sqrt(12.0))
+
+_MADV_NOHUGEPAGE = 15
+
+
+def _init_madvise():
+    try:
+        libc = ctypes.CDLL(None)
+        fn = getattr(libc, "madvise", None)
+        if fn is None:
+            return None, 4096
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        fn.restype = ctypes.c_int
+        ps = int(os.sysconf("SC_PAGE_SIZE"))
+        return fn, (ps if ps > 0 else 4096)
+    except Exception:
+        return None, 4096
+
+
+_LIBC_MADVISE, _OS_PAGE_SIZE = _init_madvise()
+
+
+def _madvise_nohugepage(arr: np.ndarray | None):
+    """对大块常驻/复用 NumPy 数组关闭透明大页 (MADV_NOHUGEPAGE)，消灭内核大页同步紧缩风暴。"""
+    if arr is None or _LIBC_MADVISE is None:
+        return arr
+    try:
+        nbytes = int(arr.nbytes)
+        if nbytes < 262144:
+            return arr
+        addr = int(arr.ctypes.data)
+        if addr == 0:
+            return arr
+        ps = _OS_PAGE_SIZE
+        aligned = addr & ~(ps - 1)
+        end_aligned = (addr + nbytes + ps - 1) & ~(ps - 1)
+        _LIBC_MADVISE(
+            ctypes.c_void_p(aligned),
+            ctypes.c_size_t(end_aligned - aligned),
+            ctypes.c_int(_MADV_NOHUGEPAGE),
+        )
+    except Exception:
+        pass
+    return arr
 
 NEW_TS_SLOTS_28 = [
     "diff_1_5", "diff_1_20", "diff_5_20", "diff_5_40", "diff_tceq_15_60",
@@ -218,16 +262,16 @@ def build_quantile_buckets_2d(regime: np.ndarray, tradable: np.ndarray, n_bucket
 
 
 @numba.njit(parallel=True, fastmath=False)
-def stratified_rank_3d(
+def stratified_rank_3d_into(
     raw_k: np.ndarray,
     buckets_2d: np.ndarray,
     tradable: np.ndarray,
     n_buckets: int,
     blend_global: float,
+    out: np.ndarray,
 ) -> np.ndarray:
-    """对 (K, T, N) 面板逐日按 buckets_2d 做桶内均匀排序 [-sqrt(3), +sqrt(3)] 并与全局秩 50/50 融合。"""
+    """对 (K, T, N) 面板逐日按 buckets_2d 做桶内均匀排序 [-sqrt(3), +sqrt(3)] 并与全局秩 50/50 融合（原地写入预分配 out）。"""
     k_cnt, t_len, n_s = raw_k.shape
-    out = np.full((k_cnt, t_len, n_s), np.nan, dtype=np.float32)
     for row_id in numba.prange(k_cnt * t_len):
         k = row_id // t_len
         t = row_id % t_len
@@ -243,6 +287,8 @@ def stratified_rank_3d(
                     idxs[g_cnt] = s
                     g_cnt += 1
         if g_cnt < 30:
+            for s in range(n_s):
+                out[k, t, s] = np.nan
             continue
         order_g = np.argsort(vals[:g_cnt])
         inv_g = np.float32(1.0 / g_cnt)
@@ -292,7 +338,21 @@ def stratified_rank_3d(
                     out[k, t, s] = w_g * gr + w_s * sr
                 else:
                     out[k, t, s] = gr
+            else:
+                out[k, t, s] = np.nan
     return out
+
+
+def stratified_rank_3d(
+    raw_k: np.ndarray,
+    buckets_2d: np.ndarray,
+    tradable: np.ndarray,
+    n_buckets: int,
+    blend_global: float,
+) -> np.ndarray:
+    """对 (K, T, N) 面板逐日按 buckets_2d 做桶内均匀排序 [-sqrt(3), +sqrt(3)] 并与全局秩 50/50 融合。"""
+    out = _madvise_nohugepage(np.empty(raw_k.shape, dtype=np.float32))
+    return stratified_rank_3d_into(raw_k, buckets_2d, tradable, n_buckets, blend_global, out)
 
 
 def pack_raw_k_p1(panels_k: np.ndarray) -> np.ndarray:
@@ -423,7 +483,7 @@ def summarize_squad_composition(
 # 2. 支持预热 + LRU 缺页补载 + 平凡因子内存锁定的 u16 内存底座与物化器
 # ==============================================================================
 class StreamingRawU16Bank:
-    """有限内存 Top-K raw_u16 / fold_u16 缓存池，命中 0 I/O，缺页 LRU 补载，支持 HBS 平凡因子锁定。"""
+    """有限内存 Top-K raw_u16 / fold_u16 缓存池，命中 0 I/O，缺页 LRU 零拷贝直写补载，支持 HBS 平凡因子锁定。"""
 
     def __init__(
         self,
@@ -440,44 +500,67 @@ class StreamingRawU16Bank:
         self.t_len = int(t_len)
         self.n_stocks = int(n_stocks)
         self.max_raw = max(1, min(int(max_raw), len(valid_store_cols)))
-        self.raw_slab = np.empty((self.max_raw, self.t_len, self.n_stocks), dtype=np.uint16)
-        self.fold_slab = np.empty((self.max_raw, self.t_len, self.n_stocks), dtype=np.uint16)
+        self.raw_slab = _madvise_nohugepage(np.empty((self.max_raw, self.t_len, self.n_stocks), dtype=np.uint16))
+        self.fold_slab = _madvise_nohugepage(np.empty((self.max_raw, self.t_len, self.n_stocks), dtype=np.uint16))
         self.cache: OrderedDict[int, int] = OrderedDict()
         self.free_slots: list[int] = list(range(self.max_raw))
         self.pinned: set[int] = set()
         self.n_miss_loads = 0
         self.n_miss_cols = 0
+        self._has_into_slots = hasattr(self.lib_sf, "sf_load_and_rank_store_cols_into_slots_u16")
 
     def preload_raw_ids(self, raw_ids: list[int], chunk_load: int = 512, log_fn=None) -> None:
+        max_add = len(self.free_slots)
         uniq: list[int] = []
         seen: set[int] = set()
         for r in raw_ids:
             ri = int(r)
-            if 0 <= ri < len(self.valid_store_cols) and ri not in seen:
+            if 0 <= ri < len(self.valid_store_cols) and ri not in seen and ri not in self.cache:
                 seen.add(ri)
                 uniq.append(ri)
-            if len(uniq) >= self.max_raw:
+            if len(uniq) >= max_add:
                 break
         if not uniq:
             return
         t0 = time.perf_counter()
-        tmp_r = np.empty((min(chunk_load, len(uniq)), self.t_len, self.n_stocks), dtype=np.uint16)
-        tmp_f = np.empty((min(chunk_load, len(uniq)), self.t_len, self.n_stocks), dtype=np.uint16)
-        for p0 in range(0, len(uniq), chunk_load):
-            sub = uniq[p0 : p0 + chunk_load]
-            k = len(sub)
-            st_cols = np.ascontiguousarray(self.valid_store_cols[sub], dtype=np.int32)
-            rc = self.lib_sf.sf_load_and_rank_store_cols_u16(
-                ctypes.c_void_p(self.store_handle), ptr_i32(st_cols), k, ptr_u16(tmp_r), ptr_u16(tmp_f),
-            )
-            if rc != 0:
-                raise RuntimeError(f"preload_raw_ids failed rc={rc}")
-            for i, ri in enumerate(sub):
-                sl = self.free_slots.pop(0)
-                self.raw_slab[sl] = tmp_r[i]
-                self.fold_slab[sl] = tmp_f[i]
-                self.cache[ri] = sl
-        del tmp_r, tmp_f
+        if self._has_into_slots:
+            for p0 in range(0, len(uniq), chunk_load):
+                sub = uniq[p0 : p0 + chunk_load]
+                k = len(sub)
+                dst_list = [self.free_slots.pop(0) for _ in range(k)]
+                st_cols = np.ascontiguousarray(self.valid_store_cols[sub], dtype=np.int32)
+                dst_slots = np.ascontiguousarray(dst_list, dtype=np.int32)
+                rc = self.lib_sf.sf_load_and_rank_store_cols_into_slots_u16(
+                    ctypes.c_void_p(self.store_handle),
+                    ptr_i32(st_cols),
+                    ptr_i32(dst_slots),
+                    k,
+                    self.max_raw,
+                    ptr_u16(self.raw_slab),
+                    ptr_u16(self.fold_slab),
+                )
+                if rc != 0:
+                    raise RuntimeError(f"preload_raw_ids(into_slots) failed rc={rc}")
+                for ri, sl in zip(sub, dst_list):
+                    self.cache[ri] = sl
+        else:
+            tmp_r = _madvise_nohugepage(np.empty((min(chunk_load, len(uniq)), self.t_len, self.n_stocks), dtype=np.uint16))
+            tmp_f = _madvise_nohugepage(np.empty((min(chunk_load, len(uniq)), self.t_len, self.n_stocks), dtype=np.uint16))
+            for p0 in range(0, len(uniq), chunk_load):
+                sub = uniq[p0 : p0 + chunk_load]
+                k = len(sub)
+                st_cols = np.ascontiguousarray(self.valid_store_cols[sub], dtype=np.int32)
+                rc = self.lib_sf.sf_load_and_rank_store_cols_u16(
+                    ctypes.c_void_p(self.store_handle), ptr_i32(st_cols), k, ptr_u16(tmp_r), ptr_u16(tmp_f),
+                )
+                if rc != 0:
+                    raise RuntimeError(f"preload_raw_ids failed rc={rc}")
+                for i, ri in enumerate(sub):
+                    sl = self.free_slots.pop(0)
+                    self.raw_slab[sl] = tmp_r[i]
+                    self.fold_slab[sl] = tmp_f[i]
+                    self.cache[ri] = sl
+            del tmp_r, tmp_f
         _log(
             f"  [u16_bank 预热完成] 驻留={len(self.cache)}/{self.max_raw} 列 "
             f"(~{len(self.cache)*self.t_len*self.n_stocks*4/1e9:.1f} GB), 耗时={time.perf_counter()-t0:.1f}s",
@@ -522,6 +605,8 @@ class StreamingRawU16Bank:
             if ri not in seen:
                 seen.add(ri)
                 req_uniq.append(ri)
+        if not req_uniq:
+            return {}
         if len(req_uniq) > self.max_raw:
             raise RuntimeError(f"单次请求 raw 数 {len(req_uniq)} 超过 slab 容量 {self.max_raw}")
         req_set = set(req_uniq)
@@ -535,15 +620,8 @@ class StreamingRawU16Bank:
             n_m = len(missing)
             self.n_miss_loads += 1
             self.n_miss_cols += n_m
-            tmp_r = np.empty((n_m, self.t_len, self.n_stocks), dtype=np.uint16)
-            tmp_f = np.empty((n_m, self.t_len, self.n_stocks), dtype=np.uint16)
-            st_cols = np.ascontiguousarray(self.valid_store_cols[missing], dtype=np.int32)
-            rc = self.lib_sf.sf_load_and_rank_store_cols_u16(
-                ctypes.c_void_p(self.store_handle), ptr_i32(st_cols), n_m, ptr_u16(tmp_r), ptr_u16(tmp_f),
-            )
-            if rc != 0:
-                raise RuntimeError(f"ensure_raw_ids failed rc={rc}")
-            for i, ri in enumerate(missing):
+            dst_list: list[int] = []
+            for _ri in missing:
                 if self.free_slots:
                     sl = self.free_slots.pop(0)
                 else:
@@ -561,10 +639,37 @@ class StreamingRawU16Bank:
                     if evict_r is None:
                         raise RuntimeError("LRU 无法腾出槽位")
                     sl = self.cache.pop(evict_r)
-                self.raw_slab[sl] = tmp_r[i]
-                self.fold_slab[sl] = tmp_f[i]
-                self.cache[ri] = sl
-            del tmp_r, tmp_f
+                dst_list.append(sl)
+
+            st_cols = np.ascontiguousarray(self.valid_store_cols[missing], dtype=np.int32)
+            if self._has_into_slots:
+                dst_slots = np.ascontiguousarray(dst_list, dtype=np.int32)
+                rc = self.lib_sf.sf_load_and_rank_store_cols_into_slots_u16(
+                    ctypes.c_void_p(self.store_handle),
+                    ptr_i32(st_cols),
+                    ptr_i32(dst_slots),
+                    n_m,
+                    self.max_raw,
+                    ptr_u16(self.raw_slab),
+                    ptr_u16(self.fold_slab),
+                )
+                if rc != 0:
+                    raise RuntimeError(f"ensure_raw_ids(into_slots) failed rc={rc}")
+                for ri, sl in zip(missing, dst_list):
+                    self.cache[ri] = sl
+            else:
+                tmp_r = _madvise_nohugepage(np.empty((n_m, self.t_len, self.n_stocks), dtype=np.uint16))
+                tmp_f = _madvise_nohugepage(np.empty((n_m, self.t_len, self.n_stocks), dtype=np.uint16))
+                rc = self.lib_sf.sf_load_and_rank_store_cols_u16(
+                    ctypes.c_void_p(self.store_handle), ptr_i32(st_cols), n_m, ptr_u16(tmp_r), ptr_u16(tmp_f),
+                )
+                if rc != 0:
+                    raise RuntimeError(f"ensure_raw_ids failed rc={rc}")
+                for i, (ri, sl) in enumerate(zip(missing, dst_list)):
+                    self.raw_slab[sl] = tmp_r[i]
+                    self.fold_slab[sl] = tmp_f[i]
+                    self.cache[ri] = sl
+                del tmp_r, tmp_f
         return {ri: self.cache[ri] for ri in req_uniq}
 
     def materialize_specs(
@@ -620,7 +725,7 @@ class StreamingRawU16Bank:
 
 
 class StreamingHybridFaceProvider:
-    """全 Rust 正式库混合面物化器：Block0 走 sf_materialize_faces_u16，Block1 走 sf_v2_materialize_new43_faces。"""
+    """全 Rust 正式库混合面物化器：Block0 走 sf_materialize_faces_u16(_into_slots)，Block1 走 sf_v2_materialize_new43_faces(_into_slots)。"""
 
     def __init__(
         self,
@@ -639,9 +744,144 @@ class StreamingHybridFaceProvider:
         self.n_stocks = u16_bank.n_stocks
         self.t_len = u16_bank.t_len
         self.asym_bot16 = bool(asym_bot16)
+        self._has_b0_into_slots = hasattr(self.lib_sf, "sf_materialize_faces_u16_into_slots")
+        self._has_b1_into_slots = hasattr(self.lib_sf, "sf_v2_materialize_new43_faces_into_slots")
 
     def with_asym(self, asym_bot16: bool) -> "StreamingHybridFaceProvider":
         return StreamingHybridFaceProvider(self.u16_bank, self.lib_sf, self.ind_mat, self.n_raw, asym_bot16=asym_bot16)
+
+    def materialize_col_keys_into_slots(
+        self,
+        keys: list[tuple[int, int]],
+        dst_slots: list[int] | np.ndarray,
+        face_slab: np.ndarray,
+        sub_raw_rows: np.ndarray,
+        win_len_turn: np.ndarray,
+    ) -> None:
+        """零拷贝把 keys 物化直写到 face_slab[dst_slots]（彻底消除内循环 u_old/u_new 分配与拷贝）。"""
+        l_cnt = len(keys)
+        n_sub = len(sub_raw_rows)
+        if l_cnt == 0 or n_sub == 0:
+            return
+        if len(dst_slots) != l_cnt:
+            raise ValueError(f"dst_slots 长度 {len(dst_slots)} != keys 长度 {l_cnt}")
+        face_slab_cap = int(face_slab.shape[0])
+        sub_i32 = np.ascontiguousarray(sub_raw_rows, dtype=np.int32)
+        asym_i32 = 1 if self.asym_bot16 else 0
+
+        def _run_group(grp_keys: list[tuple[int, int]], grp_dsts: list[int]) -> None:
+            req_raws = [_orig_raw(m, self.n_raw) for m, _ in grp_keys]
+            slot_map = self.u16_bank.ensure_raw_ids(req_raws)
+
+            old_dsts: list[int] = []
+            old_specs: list[tuple[int, int, int, int]] = []
+            new_dsts: list[int] = []
+            new_specs: list[tuple[int, int, int]] = []
+            for (m, sgn), d_sl in zip(grp_keys, grp_dsts):
+                mi = int(m)
+                si = int(sgn)
+                di = int(d_sl)
+                if mi < self.base_m_total:
+                    rem = mi % 50
+                    old_dsts.append(di)
+                    old_specs.append((slot_map[mi // 50], rem // 25, rem % 25, si))
+                else:
+                    m_off = mi - self.base_m_total
+                    new_dsts.append(di)
+                    new_specs.append((slot_map[m_off // 50], m_off % 50, si))
+
+            if old_specs:
+                sp_old = np.ascontiguousarray(np.asarray(old_specs, dtype=np.int32))
+                if self._has_b0_into_slots:
+                    ds_old = np.ascontiguousarray(np.asarray(old_dsts, dtype=np.int32))
+                    rc0 = self.lib_sf.sf_materialize_faces_u16_into_slots(
+                        ptr_u16(self.u16_bank.raw_slab),
+                        ptr_u16(self.u16_bank.fold_slab),
+                        self.u16_bank.max_raw,
+                        self.t_len,
+                        self.n_stocks,
+                        ptr_u8(win_len_turn),
+                        ptr_i32(sub_i32),
+                        n_sub,
+                        ptr_i32(sp_old),
+                        ptr_i32(ds_old),
+                        len(old_specs),
+                        face_slab_cap,
+                        asym_i32,
+                        ptr_f32(face_slab),
+                    )
+                    if rc0 != 0:
+                        raise RuntimeError(f"sf_materialize_faces_u16_into_slots failed rc={rc0}")
+                else:
+                    u_old = _madvise_nohugepage(np.empty((len(old_specs), n_sub, self.n_stocks), dtype=np.float32))
+                    self.lib_sf.sf_materialize_faces_u16(
+                        ptr_u16(self.u16_bank.raw_slab), ptr_u16(self.u16_bank.fold_slab),
+                        self.u16_bank.max_raw, self.t_len, self.n_stocks,
+                        ptr_u8(win_len_turn), 0, ptr_i32(sub_i32), n_sub,
+                        None, 0, None, None, 0, None,
+                        ptr_i32(sp_old), len(old_specs), ptr_f32(u_old),
+                    )
+                    if self.asym_bot16:
+                        self.lib_sf.sf_v2_apply_asym_bot16_inplace(ptr_f32(u_old), len(old_specs) * n_sub, self.n_stocks)
+                    for j, d_sl in enumerate(old_dsts):
+                        face_slab[d_sl] = u_old[j]
+                    del u_old
+
+            if new_specs:
+                assert self.ind_mat is not None, "物化 Block 1 新 43 面需要申万一级行业矩阵 ind_mat"
+                sp_new = np.ascontiguousarray(np.asarray(new_specs, dtype=np.int32))
+                if self._has_b1_into_slots:
+                    ds_new = np.ascontiguousarray(np.asarray(new_dsts, dtype=np.int32))
+                    rc1 = self.lib_sf.sf_v2_materialize_new43_faces_into_slots(
+                        ptr_u16(self.u16_bank.raw_slab),
+                        ptr_u16(self.u16_bank.fold_slab),
+                        ptr_i8(self.ind_mat),
+                        self.u16_bank.max_raw,
+                        self.t_len,
+                        self.n_stocks,
+                        ptr_u8(win_len_turn),
+                        ptr_i32(sub_i32),
+                        n_sub,
+                        ptr_i32(sp_new),
+                        ptr_i32(ds_new),
+                        len(new_specs),
+                        face_slab_cap,
+                        asym_i32,
+                        ptr_f32(face_slab),
+                    )
+                    if rc1 != 0:
+                        raise RuntimeError(f"sf_v2_materialize_new43_faces_into_slots failed rc={rc1}")
+                else:
+                    u_new = _madvise_nohugepage(np.empty((len(new_specs), n_sub, self.n_stocks), dtype=np.float32))
+                    rc = self.lib_sf.sf_v2_materialize_new43_faces(
+                        ptr_u16(self.u16_bank.raw_slab), ptr_u16(self.u16_bank.fold_slab),
+                        self.u16_bank.max_raw, self.t_len, self.n_stocks,
+                        ptr_i8(self.ind_mat), ptr_u8(win_len_turn),
+                        ptr_i32(sub_i32), n_sub, ptr_i32(sp_new), len(new_specs),
+                        asym_i32, ptr_f32(u_new),
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"sf_v2_materialize_new43_faces failed rc={rc}")
+                    for j, d_sl in enumerate(new_dsts):
+                        face_slab[d_sl] = u_new[j]
+                    del u_new
+
+        uniq_raws = list(dict.fromkeys(_orig_raw(m, self.n_raw) for m, _ in keys))
+        dst_list = [int(x) for x in dst_slots]
+        if len(uniq_raws) <= self.u16_bank.max_raw:
+            _run_group(keys, dst_list)
+            return
+        step = max(1, self.u16_bank.max_raw - len(self.u16_bank.pinned))
+        for st in range(0, len(uniq_raws), step):
+            grp_set = set(uniq_raws[st : st + step])
+            g_keys: list[tuple[int, int]] = []
+            g_dsts: list[int] = []
+            for k_it, d_sl in zip(keys, dst_list):
+                if _orig_raw(k_it[0], self.n_raw) in grp_set:
+                    g_keys.append(k_it)
+                    g_dsts.append(d_sl)
+            if g_keys:
+                _run_group(g_keys, g_dsts)
 
     def materialize_col_keys(
         self,
@@ -651,91 +891,78 @@ class StreamingHybridFaceProvider:
     ) -> np.ndarray:
         l_cnt = len(keys)
         n_sub = len(sub_raw_rows)
-        out = np.empty((l_cnt, n_sub, self.n_stocks), dtype=np.float32)
+        out = _madvise_nohugepage(np.empty((l_cnt, n_sub, self.n_stocks), dtype=np.float32))
         if l_cnt == 0 or n_sub == 0:
             return out
-
-        req_raws = [_orig_raw(m, self.n_raw) for m, _ in keys]
-        slot_map = self.u16_bank.ensure_raw_ids(req_raws)
-        sub_i32 = np.ascontiguousarray(sub_raw_rows, dtype=np.int32)
-
-        old_pos, old_specs = [], []
-        new_pos, new_specs = [], []
-        for i, (m, sgn) in enumerate(keys):
-            if m < self.base_m_total:
-                rem = m % 50
-                old_pos.append(i)
-                old_specs.append((slot_map[m // 50], rem // 25, rem % 25, sgn))
-            else:
-                m_off = m - self.base_m_total
-                new_pos.append(i)
-                new_specs.append((slot_map[m_off // 50], m_off % 50, sgn))
-
-        if old_pos:
-            sp_old = np.ascontiguousarray(np.asarray(old_specs, dtype=np.int32))
-            u_old = np.empty((len(old_pos), n_sub, self.n_stocks), dtype=np.float32)
-            self.lib_sf.sf_materialize_faces_u16(
-                ptr_u16(self.u16_bank.raw_slab), ptr_u16(self.u16_bank.fold_slab),
-                self.u16_bank.max_raw, self.t_len, self.n_stocks,
-                ptr_u8(win_len_turn), 0, ptr_i32(sub_i32), n_sub,
-                None, 0, None, None, 0, None,
-                ptr_i32(sp_old), len(old_pos), ptr_f32(u_old),
-            )
-            if self.asym_bot16:
-                self.lib_sf.sf_v2_apply_asym_bot16_inplace(ptr_f32(u_old), len(old_pos) * n_sub, self.n_stocks)
-            for j, dst_i in enumerate(old_pos):
-                out[dst_i] = u_old[j]
-            del u_old
-
-        if new_pos:
-            assert self.ind_mat is not None, "物化 Block 1 新 43 面需要申万一级行业矩阵 ind_mat"
-            sp_new = np.ascontiguousarray(np.asarray(new_specs, dtype=np.int32))
-            u_new = np.empty((len(new_pos), n_sub, self.n_stocks), dtype=np.float32)
-            rc = self.lib_sf.sf_v2_materialize_new43_faces(
-                ptr_u16(self.u16_bank.raw_slab), ptr_u16(self.u16_bank.fold_slab),
-                self.u16_bank.max_raw, self.t_len, self.n_stocks,
-                ptr_i8(self.ind_mat), ptr_u8(win_len_turn),
-                ptr_i32(sub_i32), n_sub, ptr_i32(sp_new), len(new_pos),
-                1 if self.asym_bot16 else 0, ptr_f32(u_new),
-            )
-            if rc != 0:
-                raise RuntimeError(f"sf_v2_materialize_new43_faces failed rc={rc}")
-            for j, dst_i in enumerate(new_pos):
-                out[dst_i] = u_new[j]
-            del u_new
-
+        self.materialize_col_keys_into_slots(keys, list(range(l_cnt)), out, sub_raw_rows, win_len_turn)
         return out
 
 
 class HybridVerifFaceCache:
-    """兼容原生 50 面 / 新 43 面 / HBS 虚拟单因子的验证期衍生面 LRU 缓存。"""
+    """兼容原生 50 面 / 新 43 面 / HBS 虚拟单因子的验证期衍生面预分配 slab LRU 缓存（零内循环 mmap/munmap/copy）。"""
 
     def __init__(self, provider, ctx: dict, sub_eval_idx: np.ndarray, sig_rows_all: np.ndarray, max_items: int = 12000):
         self.provider = provider
         self.ctx = ctx
         self.sub_eval_idx = np.ascontiguousarray(sub_eval_idx, dtype=np.int32)
         self.sub_raw_rows = np.ascontiguousarray(sig_rows_all[self.sub_eval_idx], dtype=np.int32)
-        self.n_sub = len(self.sub_eval_idx)
-        self.max_items = int(max_items)
-        self.cache: OrderedDict[tuple[int, int], np.ndarray] = OrderedDict()
+        self.n_sub = int(len(self.sub_eval_idx))
+        self.n_stocks = int(ctx["n_stocks"])
+        self.max_items = max(1, int(max_items))
+        self.face_slab: np.ndarray | None = _madvise_nohugepage(
+            np.empty((self.max_items, self.n_sub, self.n_stocks), dtype=np.float32)
+        )
+        self.free_slots: list[int] = list(range(self.max_items))
+        self.cache: OrderedDict[tuple[int, int], int] = OrderedDict()
+
+    def release(self) -> None:
+        self.cache.clear()
+        self.free_slots.clear()
+        self.face_slab = None
 
     def get_many(self, keys: list[tuple[int, int]]) -> list[np.ndarray]:
+        if not keys:
+            return []
+        if self.face_slab is None:
+            raise RuntimeError("HybridVerifFaceCache 已释放，无法继续 get_many")
+        req_set: set[tuple[int, int]] = set()
         missing: list[tuple[int, int]] = []
-        seen_m: set[tuple[int, int]] = set()
         for k in keys:
-            if k in self.cache:
-                self.cache.move_to_end(k)
-            elif k not in seen_m:
-                missing.append(k)
-                seen_m.add(k)
+            if k not in req_set:
+                req_set.add(k)
+                if k in self.cache:
+                    self.cache.move_to_end(k)
+                else:
+                    missing.append(k)
+        if len(req_set) > self.max_items:
+            raise RuntimeError(f"单次请求面数 {len(req_set)} 超过 face_slab 容量 {self.max_items}")
         if missing:
-            u = self.provider.materialize_col_keys(missing, self.sub_raw_rows, self.ctx["win_len_turn"])
-            for i, k in enumerate(missing):
-                while len(self.cache) >= self.max_items:
-                    self.cache.popitem(last=False)
-                self.cache[k] = u[i].copy()
-            del u
-        return [self.cache[k] for k in keys]
+            dst_slots: list[int] = []
+            for _k in missing:
+                if self.free_slots:
+                    sl = self.free_slots.pop(0)
+                else:
+                    evict_k = None
+                    for cand_k in self.cache.keys():
+                        if cand_k not in req_set:
+                            evict_k = cand_k
+                            break
+                    if evict_k is None:
+                        raise RuntimeError("HybridVerifFaceCache LRU 无法腾出槽位")
+                    sl = self.cache.pop(evict_k)
+                dst_slots.append(sl)
+            if hasattr(self.provider, "materialize_col_keys_into_slots"):
+                self.provider.materialize_col_keys_into_slots(
+                    missing, dst_slots, self.face_slab, self.sub_raw_rows, self.ctx["win_len_turn"]
+                )
+            else:
+                u = self.provider.materialize_col_keys(missing, self.sub_raw_rows, self.ctx["win_len_turn"])
+                for i, sl in enumerate(dst_slots):
+                    self.face_slab[sl] = u[i]
+                del u
+            for k, sl in zip(missing, dst_slots):
+                self.cache[k] = sl
+        return [self.face_slab[self.cache[k]] for k in keys]
 
 
 # ==============================================================================
@@ -921,7 +1148,7 @@ def build_h1h2_proxy_multi5_strided(ic_mat: np.ndarray, stride: int = 1) -> np.n
     sub = ic_mat[:, ::stride] if stride > 1 else ic_mat
     m_tot, n_t = sub.shape
     t_half = n_t // 2
-    out = np.empty((5, m_tot, t_half), dtype=np.float32)
+    out = _madvise_nohugepage(np.empty((5, m_tot, t_half), dtype=np.float32))
     chunk = 50_000
     for r0 in range(0, m_tot, chunk):
         r1 = min(m_tot, r0 + chunk)
@@ -934,7 +1161,7 @@ def build_h1h2_proxy_multi5_strided(ic_mat: np.ndarray, stride: int = 1) -> np.n
         out[2, r0:r1] = h1_c
         out[3, r0:r1] = h1_c
         out[4, r0:r1] = h2_c
-    return np.ascontiguousarray(out, dtype=np.float32)
+    return out
 
 
 def assemble_track_v2(
@@ -1137,64 +1364,92 @@ def assemble_track_v2(
         other_proxy_uics = np.ascontiguousarray(locked_proxy_uics[:n_locked], dtype=np.float32) if n_locked > 0 else None
         other_verif_ics = locked_verif_ics[:n_locked]
 
-        out_ok1 = np.zeros(n_found, dtype=np.uint8)
-        out_ok05 = np.zeros(n_found, dtype=np.uint8)
-        lib.sf_filter_helper_cands(
-            ptr_i32(part_idx), n_found,
-            ptr_i8(fp_i8), ptr_f32(fp_sc), ptr_f32(res_sc), ptr_i8(col_sgn), d_fp,
-            ptr_f32(view["ic_target"]), n_T,
-            ptr_f32(sq_fp), float(sq_norm_sq), ptr_f32(sq_ic_clean),
-            ptr_f32(other_fps), ptr_f32(other_proxy_uics), n_locked,
-            float(INTER_MAX_CORR), float(INTER_MEAN_CORR), 0.59,
-            ptr_u8(out_ok1), ptr_u8(out_ok05),
-        )
-
-        acc_pos = np.flatnonzero((out_ok1 | out_ok05) != 0)
+        # 渐进分批调用 sf_filter_helper_cands（0..128 -> 128..384 -> 384..end），满 top_exact_m 即停，与全量筛 100% 逐位一致
         cand_cols: list[tuple[int, int, np.ndarray, np.ndarray]] = []
         seen_raw_in_cands: set[int] = set()
-        for idx_p in acc_pos:
-            m_c = int(part_idx[idx_p])
-            if m_c in used_cols:
-                continue
-            r_orig = _orig_raw(m_c, n_raw)
-            if r_orig in seen_raw_in_cands:
-                continue
-            if lineage_mgr is not None:
-                if lineage_mgr.intersects_blocked(m_c, blocked_orig):
-                    continue
-                if not lineage_mgr.can_add_col(raw_counts, m_c, MAX_RAW_REUSE_TRACK):
-                    continue
-            elif r_orig in blocked_orig:
-                continue
-            sgn_c = int(col_sgn[m_c])
-            u_c = _unit_fp(fp_i8, fp_sc, m_c, sgn_c)
-            sig_c = float(res_sc[m_c])
-            fp1 = sq_fp + 1.0 * sig_c * u_c
-            fp05 = sq_fp + 0.5 * sig_c * u_c
-            nm1 = float(np.linalg.norm(fp1))
-            nm05 = float(np.linalg.norm(fp05))
-            if nm1 <= 1e-8 or nm05 <= 1e-8:
-                continue
-            ok1 = bool(out_ok1[idx_p] != 0)
-            ok05 = bool(out_ok05[idx_p] != 0)
-            seen_raw_in_cands.add(r_orig)
-            cand_cols.append((m_c, sgn_c, (fp1 / nm1) if ok1 else np.zeros(0), (fp05 / nm05) if ok05 else np.zeros(0)))
-            if len(cand_cols) >= top_exact_m:
+        seg_bounds = (
+            (0, min(n_found, 128)),
+            (128, min(n_found, 384)),
+            (384, n_found),
+        )
+        for seg_b0, seg_b1 in seg_bounds:
+            if seg_b0 >= seg_b1 or len(cand_cols) >= top_exact_m:
                 break
+            seg_n = seg_b1 - seg_b0
+            seg_part = np.ascontiguousarray(part_idx[seg_b0:seg_b1], dtype=np.int32)
+            seg_ok1 = np.zeros(seg_n, dtype=np.uint8)
+            seg_ok05 = np.zeros(seg_n, dtype=np.uint8)
+            lib.sf_filter_helper_cands(
+                ptr_i32(seg_part), seg_n,
+                ptr_i8(fp_i8), ptr_f32(fp_sc), ptr_f32(res_sc), ptr_i8(col_sgn), d_fp,
+                ptr_f32(view["ic_target"]), n_T,
+                ptr_f32(sq_fp), float(sq_norm_sq), ptr_f32(sq_ic_clean),
+                ptr_f32(other_fps), ptr_f32(other_proxy_uics), n_locked,
+                float(INTER_MAX_CORR), float(INTER_MEAN_CORR), 0.59,
+                ptr_u8(seg_ok1), ptr_u8(seg_ok05),
+            )
+            acc_pos = np.flatnonzero((seg_ok1 | seg_ok05) != 0)
+            for idx_p in acc_pos:
+                m_c = int(seg_part[idx_p])
+                if m_c in used_cols:
+                    continue
+                r_orig = _orig_raw(m_c, n_raw)
+                if r_orig in seen_raw_in_cands:
+                    continue
+                if lineage_mgr is not None:
+                    if lineage_mgr.intersects_blocked(m_c, blocked_orig):
+                        continue
+                    if not lineage_mgr.can_add_col(raw_counts, m_c, MAX_RAW_REUSE_TRACK):
+                        continue
+                elif r_orig in blocked_orig:
+                    continue
+                sgn_c = int(col_sgn[m_c])
+                u_c = _unit_fp(fp_i8, fp_sc, m_c, sgn_c)
+                sig_c = float(res_sc[m_c])
+                fp1 = sq_fp + 1.0 * sig_c * u_c
+                fp05 = sq_fp + 0.5 * sig_c * u_c
+                nm1 = float(np.linalg.norm(fp1))
+                nm05 = float(np.linalg.norm(fp05))
+                if nm1 <= 1e-8 or nm05 <= 1e-8:
+                    continue
+                ok1 = bool(seg_ok1[idx_p] != 0)
+                ok05 = bool(seg_ok05[idx_p] != 0)
+                seen_raw_in_cands.add(r_orig)
+                cand_cols.append((m_c, sgn_c, (fp1 / nm1) if ok1 else np.zeros(0), (fp05 / nm05) if ok05 else np.zeros(0)))
+                if len(cand_cols) >= top_exact_m:
+                    break
 
         if not cand_cols:
             return None
 
-        base_faces = face_cache.get_many([(m_b, s_b) for m_b, s_b, _ in base_members])
-        col_faces = face_cache.get_many([(m_c, sgn_c) for m_c, sgn_c, _, _ in cand_cols])
+        n_base_m = len(base_members)
+        all_eval_keys = [(m_b, s_b) for m_b, s_b, _ in base_members] + [(m_c, sgn_c) for m_c, sgn_c, _, _ in cand_cols]
+        all_eval_faces = face_cache.get_many(all_eval_keys)
+        base_faces = all_eval_faces[:n_base_m]
+        col_faces = all_eval_faces[n_base_m:]
         base_ptrs = _make_ptr_array(base_faces)
         base_w_arr = np.asarray([w_b for _, _, w_b in base_members], dtype=np.float32)
 
-        eval_faces, eval_w = [], []
-        for fi in col_faces:
-            eval_faces.append(fi); eval_w.append(1.0)
-            eval_faces.append(fi); eval_w.append(0.5)
+        # 跳过已被 sf_filter_helper_cands 否决的权重，仅传入通过的 (cand, weight) 对
+        eval_faces: list[np.ndarray] = []
+        eval_w: list[float] = []
+        eval_slot_map: list[tuple[int, int]] = []
+        for fi, (_, _, ufp1, ufp05) in zip(col_faces, cand_cols):
+            idx1 = -1
+            idx05 = -1
+            if len(ufp1) > 0:
+                idx1 = len(eval_faces)
+                eval_faces.append(fi)
+                eval_w.append(1.0)
+            if len(ufp05) > 0:
+                idx05 = len(eval_faces)
+                eval_faces.append(fi)
+                eval_w.append(0.5)
+            eval_slot_map.append((idx1, idx05))
+
         k_fin = len(eval_faces)
+        if k_fin == 0:
+            return None
         cand_ptrs = _make_ptr_array(eval_faces)
         cand_w_arr = np.asarray(eval_w, dtype=np.float32)
         min_fin_need = (len(base_members) + 2) // 2
@@ -1215,15 +1470,24 @@ def assemble_track_v2(
         best_eff_sc = cur_score * (1.0 + min_rel_gain * 0.5)
 
         for ci_c, (m_c, sgn_c, ufp1, ufp05) in enumerate(cand_cols):
-            sc1, ok1_sc, vic1 = _eval_verif_1d(verif_ic10[2 * ci_c])
-            sc05, ok05_sc, vic05 = _eval_verif_1d(verif_ic10[2 * ci_c + 1])
+            idx1, idx05 = eval_slot_map[ci_c]
+            pass1 = False
+            sc1 = -1e9
+            vic1 = None
+            if idx1 >= 0:
+                sc1, ok1_sc, vic1 = _eval_verif_1d(verif_ic10[idx1])
+                pass1 = ok1_sc and (sc1 > target_min_sc)
+                if pass1 and n_locked > 0 and _max_abs_ic_corr_vec_vs_mat(vic1, other_verif_ics) > 0.575:
+                    pass1 = False
 
-            pass1 = (len(ufp1) > 0) and ok1_sc and (sc1 > target_min_sc)
-            if pass1 and n_locked > 0 and _max_abs_ic_corr_vec_vs_mat(vic1, other_verif_ics) > 0.575:
-                pass1 = False
-            pass05 = (len(ufp05) > 0) and ok05_sc and (sc05 > target_min_sc)
-            if pass05 and n_locked > 0 and _max_abs_ic_corr_vec_vs_mat(vic05, other_verif_ics) > 0.575:
-                pass05 = False
+            pass05 = False
+            sc05 = -1e9
+            vic05 = None
+            if idx05 >= 0:
+                sc05, ok05_sc, vic05 = _eval_verif_1d(verif_ic10[idx05])
+                pass05 = ok05_sc and (sc05 > target_min_sc)
+                if pass05 and n_locked > 0 and _max_abs_ic_corr_vec_vs_mat(vic05, other_verif_ics) > 0.575:
+                    pass05 = False
 
             chosen_c = None
             if pass1 and pass05:
@@ -1475,6 +1739,21 @@ def eval_pool_grand_stats_gap(
     d_bt = len(eff_ar)
     eval_t_idx = np.arange(t_eval, dtype=np.int32)
     ir_sqrt = math.sqrt(50.0 if gap == 5 else 250.0)
+    if n_k == 0:
+        z0 = np.zeros((0, 0), dtype=np.float64)
+        e0 = np.zeros(0, dtype=np.float64)
+        return {
+            "n_k": 0, "gap": int(gap), "ir_sqrt": ir_sqrt,
+            "mu10": e0, "sd10": e0, "ir10": e0,
+            "muc2": e0, "sdc2": e0, "irc2": e0,
+            "ew_mu10": e0, "ew_ir10": e0, "ew_blend10": e0,
+            "ew_muc2": e0, "ew_irc2": e0, "ew_blendc2": e0,
+            "cs10_signed": z0, "csc2_signed": z0,
+            "ic10_signed": z0, "icc2_signed": z0,
+            "abs_cs10": z0, "abs_csc2": z0,
+            "abs_ic10": z0, "abs_icc2": z0,
+            "abs_ic10_ewguard": z0, "abs_icc2_ewguard": z0,
+        }
 
     trad_ar = np.ascontiguousarray(ctx_ar["tradable"][:t_eval])
     sq10_ar = np.ascontiguousarray(ctx_ar["style_q_10_full"][:t_eval])
@@ -1487,15 +1766,36 @@ def eval_pool_grand_stats_gap(
     cs_days = np.linspace(30, max(31, t_eval - 10), 60, dtype=np.int32)
     n_cs_d = len(cs_days)
 
-    cs10_buf = np.zeros((n_cs_d, n_k, n_stocks), dtype=np.float32)
-    csc2_buf = np.zeros((n_cs_d, n_k, n_stocks), dtype=np.float32)
+    cs10_buf = _madvise_nohugepage(np.zeros((n_cs_d, n_k, n_stocks), dtype=np.float32))
+    csc2_buf = _madvise_nohugepage(np.zeros((n_cs_d, n_k, n_stocks), dtype=np.float32))
     ic10_no = np.full((n_k, d_bt), np.nan, dtype=np.float32)
     ic10_dy = np.full((n_k, d_bt), np.nan, dtype=np.float32)
     icc2_no = np.full((n_k, d_bt), np.nan, dtype=np.float32)
     icc2_dy = np.full((n_k, d_bt), np.nan, dtype=np.float32)
 
-    for c0 in range(0, n_k, chunk_size):
-        c1 = min(n_k, c0 + chunk_size)
+    eff_chunk = max(1, min(int(chunk_size), 64, n_k))
+    raw_c_buf = _madvise_nohugepage(np.empty((eff_chunk + 1, t_eval, n_stocks), dtype=np.float32))
+    panel_buf = (
+        _madvise_nohugepage(np.empty((eff_chunk, t_eval, n_stocks), dtype=np.float32))
+        if bkt_ar is not None
+        else None
+    )
+    neu_c_buf = _madvise_nohugepage(np.empty((eff_chunk, t_eval, n_stocks), dtype=np.float32))
+    ic_no_buf = np.empty((eff_chunk, d_bt), dtype=np.float32)
+    ic_dy_buf = np.empty((eff_chunk, d_bt), dtype=np.float32)
+    # 新版 Rust 库中 sf_eval_tail_v4_exact_backtest 支持 4 个收益输出指针传 None（触发 IC-only 快路径）；
+    # 若尚未重编旧 .so，则安全复用小缓冲避免空指针解引用
+    use_ic_only_null = hasattr(lib, "sf_materialize_faces_u16_into_slots")
+    if use_ic_only_null:
+        top_buf = bot_buf = mkt_buf = rat_buf = None
+    else:
+        top_buf = np.empty((eff_chunk, d_bt), dtype=np.float64)
+        bot_buf = np.empty((eff_chunk, d_bt), dtype=np.float64)
+        mkt_buf = np.empty((eff_chunk, d_bt), dtype=np.float64)
+        rat_buf = np.empty((eff_chunk, d_bt), dtype=np.float64)
+
+    for c0 in range(0, n_k, eff_chunk):
+        c1 = min(n_k, c0 + eff_chunk)
         sub_sq = cand_squads[c0:c1]
         sub_n = c1 - c0
 
@@ -1521,24 +1821,23 @@ def eval_pool_grand_stats_gap(
         ui_arr = np.ascontiguousarray(ui_l, dtype=np.int32)
         w_arr = np.ascontiguousarray(w_l, dtype=np.float32)
 
-        raw_c = np.empty((sub_n + 1, t_eval, n_stocks), dtype=np.float32)
+        raw_c = raw_c_buf[: sub_n + 1]
         lib.sf_combine_squads_from_uniq(
             ptr_f32(u_u), l_u, t_eval, n_stocks,
             ptr_i32(offs), ptr_i32(ui_arr), ptr_f32(w_arr), sub_n, ptr_f32(raw_c),
         )
         del u_u
 
-        if bkt_ar is not None:
-            panel_use = stratified_rank_3d(raw_c[:sub_n], bkt_ar, trad_ar, 3, 0.50)
-            del raw_c
-            p_cont = np.ascontiguousarray(panel_use, dtype=np.float32)
-            del panel_use
+        if bkt_ar is not None and panel_buf is not None:
+            p_cont = panel_buf[:sub_n]
+            stratified_rank_3d_into(raw_c_buf[:sub_n], bkt_ar, trad_ar, 3, 0.50, p_cont)
         else:
-            p_cont = np.ascontiguousarray(raw_c[:sub_n], dtype=np.float32)
-            del raw_c
+            p_cont = raw_c_buf[:sub_n]
 
+        neu_c = neu_c_buf[:sub_n]
+        ic_no_c = ic_no_buf[:sub_n]
+        ic_dy_c = ic_dy_buf[:sub_n]
         for tag, style_q, n_st in (("b10", sq10_ar, int(ctx_ar["n_b10"])), ("c2", sqc2_ar, int(ctx_ar["n_c2"]))):
-            neu_c = np.empty((sub_n, t_eval, n_stocks), dtype=np.float32)
             lib.sf_neutralize_block(
                 ptr_f32(p_cont), sub_n, t_eval, n_stocks,
                 ptr_u8(trad_ar), ptr_f32(style_q), n_st, ptr_f32(neu_c),
@@ -1550,17 +1849,14 @@ def eval_pool_grand_stats_gap(
                 for di_pos, d_row in enumerate(cs_days):
                     csc2_buf[di_pos, c0:c1, :] = neu_c[:, int(d_row), :]
 
-            top_r = np.empty((sub_n, d_bt), dtype=np.float64)
-            bot_r = np.empty((sub_n, d_bt), dtype=np.float64)
-            mkt_r = np.empty((sub_n, d_bt), dtype=np.float64)
-            rat_r = np.empty((sub_n, d_bt), dtype=np.float64)
-            ic_no_c = np.empty((sub_n, d_bt), dtype=np.float32)
-            ic_dy_c = np.empty((sub_n, d_bt), dtype=np.float32)
             lib.sf_eval_tail_v4_exact_backtest(
                 ptr_f32(neu_c), sub_n, t_eval, n_stocks,
                 ptr_f32(ret_ar), ptr_f32(rsum_ar), ptr_f32(res_ar),
                 ptr_i32(eff_ar), d_bt, int(gap), 10,
-                ptr_f64(top_r), ptr_f64(bot_r), ptr_f64(mkt_r), ptr_f64(rat_r),
+                None if use_ic_only_null else ptr_f64(top_buf[:sub_n]),
+                None if use_ic_only_null else ptr_f64(bot_buf[:sub_n]),
+                None if use_ic_only_null else ptr_f64(mkt_buf[:sub_n]),
+                None if use_ic_only_null else ptr_f64(rat_buf[:sub_n]),
                 ptr_f32(ic_no_c), ptr_f32(ic_dy_c),
             )
             if tag == "b10":
@@ -1569,8 +1865,8 @@ def eval_pool_grand_stats_gap(
             else:
                 icc2_no[c0:c1] = ic_no_c
                 icc2_dy[c0:c1] = ic_dy_c
-            del neu_c, top_r, bot_r, mkt_r, rat_r, ic_no_c, ic_dy_c
-        del p_cont
+
+    del raw_c_buf, panel_buf, neu_c_buf, ic_no_buf, ic_dy_buf, top_buf, bot_buf, mkt_buf, rat_buf
 
     def _cs_from_buf(buf: np.ndarray) -> np.ndarray:
         corr_acc = np.zeros((n_k, n_k), dtype=np.float64)
@@ -2428,6 +2724,7 @@ def screen_super_v2_or_ext_from_context(
     scan_cache_series_key: str | None = None,
     scan_cache_canonical_store_dir: str | None = None,
     log_fn: Callable[[str], None] | None = None,
+    skip_precompute_mat: bool = False,
 ) -> dict:
     """四开关黑旋风统一筛选+物化入口（支持 super_v2 / super_v2_full / super_a3_experimental / super_hbs_experimental 任意组合）。"""
     from .super_factor_a3 import A3FunnelConfig, enhance_squads_with_a3
@@ -2495,6 +2792,21 @@ def screen_super_v2_or_ext_from_context(
         raise RuntimeError(f"sf_open_direct_store 打开失败: {store_dir}")
 
     u16_bank: StreamingRawU16Bank | None = None
+    _bg_save_thread: threading.Thread | None = None
+    _bg_save_err: list[BaseException] = []
+    _bg_save_arrays: dict[str, np.ndarray | None] = {}
+
+    def _wait_bg_save(raise_on_error: bool = True) -> None:
+        nonlocal _bg_save_thread
+        if _bg_save_thread is not None:
+            if _bg_save_thread.is_alive():
+                _log("  [等待 Stage 1 扫描特征缓存后台落盘完成...]", log_fn)
+            _bg_save_thread.join()
+            _bg_save_thread = None
+            _bg_save_arrays.clear()
+        if raise_on_error and _bg_save_err:
+            raise RuntimeError(f"Stage 1 扫描特征缓存后台落盘失败: {_bg_save_err[0]}") from _bg_save_err[0]
+
     try:
         # ---- Stage 1: Rust 单趟流式扫描（50 面或 93 面，同步产出 10B+C2 与 32k 指纹；支持命中/持久化本地 HDD 扫描缓存） ----
         t_s1 = time.perf_counter()
@@ -2547,33 +2859,34 @@ def screen_super_v2_or_ext_from_context(
                 _cache_hit_arrays = _sfc.load_scan_cache(_hit_dir, _hit_meta, slice_to_b0=_is_sliced, use_mmap=False)
 
         if _cache_hit_arrays is not None:
-            ic5_b10 = _cache_hit_arrays["ic5_b10"]
-            ic5_c2 = _cache_hit_arrays["ic5_c2"] if do_g5_c2 else None
-            ic1_b10 = _cache_hit_arrays["ic1_b10"] if do_g1_10 else None
-            ic1_c2 = _cache_hit_arrays["ic1_c2"] if do_g1_c2 else None
-            fp_i8 = _cache_hit_arrays["fp_full_i8"]
-            fp_sc = _cache_hit_arrays["fp_full_sc"]
-            res_sc = _cache_hit_arrays["res_full_sc"]
-            vd5 = _cache_hit_arrays["vd5_all"]
-            vd1 = _cache_hit_arrays["vd1_all"] if do_g1_10 else None
+            ic5_b10 = _madvise_nohugepage(_cache_hit_arrays["ic5_b10"])
+            ic5_c2 = _madvise_nohugepage(_cache_hit_arrays["ic5_c2"]) if do_g5_c2 else None
+            ic1_b10 = _madvise_nohugepage(_cache_hit_arrays["ic1_b10"]) if do_g1_10 else None
+            ic1_c2 = _madvise_nohugepage(_cache_hit_arrays["ic1_c2"]) if do_g1_c2 else None
+            fp_i8 = _madvise_nohugepage(_cache_hit_arrays["fp_full_i8"])
+            fp_sc = _madvise_nohugepage(_cache_hit_arrays["fp_full_sc"])
+            res_sc = _madvise_nohugepage(_cache_hit_arrays["res_full_sc"])
+            vd5 = _madvise_nohugepage(_cache_hit_arrays["vd5_all"])
+            vd1 = _madvise_nohugepage(_cache_hit_arrays["vd1_all"]) if do_g1_10 else None
+            _cache_hit_arrays.clear()
             _log(
                 f"  [Stage 1 扫描缓存加载完成] n_raw={n_raw:,}, faces={'93' if super_v2 else '50'}, 耗时={time.perf_counter()-t_s1:.1f}s",
                 log_fn,
             )
         else:
-            ic5_b10 = np.empty((m_tot, n_g5), dtype=np.float32)
-            ic5_c2 = np.empty((m_tot, n_g5), dtype=np.float32) if do_g5_c2 else None
-            ic1_b10 = np.empty((m_tot, n_g1), dtype=np.float32) if do_g1_10 else None
-            ic1_c2 = np.empty((m_tot, n_g1), dtype=np.float32) if do_g1_c2 else None
-            fp_i8 = np.empty((m_tot, d_fp), dtype=np.int8)
-            fp_sc = np.empty(m_tot, dtype=np.float32)
-            res_sc = np.empty(m_tot, dtype=np.float32)
-            vd5 = np.empty(m_tot, dtype=np.uint16)
-            vd1 = np.empty(m_tot, dtype=np.uint16) if do_g1_10 else None
+            ic5_b10 = _madvise_nohugepage(np.empty((m_tot, n_g5), dtype=np.float32))
+            ic5_c2 = _madvise_nohugepage(np.empty((m_tot, n_g5), dtype=np.float32)) if do_g5_c2 else None
+            ic1_b10 = _madvise_nohugepage(np.empty((m_tot, n_g1), dtype=np.float32)) if do_g1_10 else None
+            ic1_c2 = _madvise_nohugepage(np.empty((m_tot, n_g1), dtype=np.float32)) if do_g1_c2 else None
+            fp_i8 = _madvise_nohugepage(np.empty((m_tot, d_fp), dtype=np.int8))
+            fp_sc = _madvise_nohugepage(np.empty(m_tot, dtype=np.float32))
+            res_sc = _madvise_nohugepage(np.empty(m_tot, dtype=np.float32))
+            vd5 = _madvise_nohugepage(np.empty(m_tot, dtype=np.uint16))
+            vd1 = _madvise_nohugepage(np.empty(m_tot, dtype=np.uint16)) if do_g1_10 else None
 
             bs = min(int(batch_size), n_raw)
-            batch_ru = np.empty((bs, t_len, n_stocks), dtype=np.uint16)
-            batch_fu = np.empty((bs, t_len, n_stocks), dtype=np.uint16)
+            batch_ru = _madvise_nohugepage(np.empty((bs, t_len, n_stocks), dtype=np.uint16))
+            batch_fu = _madvise_nohugepage(np.empty((bs, t_len, n_stocks), dtype=np.uint16))
 
             for r0 in range(0, n_raw, bs):
                 r1 = min(n_raw, r0 + bs)
@@ -2625,31 +2938,50 @@ def screen_super_v2_or_ext_from_context(
             _log(f"  [Stage 1 流式扫描完成] n_raw={n_raw:,}, faces={'93' if super_v2 else '50'}, 耗时={scan_elapsed:.1f}s", log_fn)
 
             if _cache_mod is not None and _cache_entry_name is not None and _cache_spec is not None and _cache_hdd_path is not None:
-                t_save = time.perf_counter()
                 save_spec = dict(_cache_spec)
                 if scan_cache_canonical_store_dir and str(Path(scan_cache_canonical_store_dir).resolve()) != str(Path(store_dir).resolve()):
                     save_spec["source_staging_store_dir"] = str(Path(store_dir).resolve())
-                saved_path = _cache_mod.save_scan_cache(
-                    _cache_entry_name,
-                    save_spec,
-                    {
-                        "ic5_b10": ic5_b10,
-                        "ic5_c2": ic5_c2,
-                        "ic1_b10": ic1_b10,
-                        "ic1_c2": ic1_c2,
-                        "fp_full_i8": fp_i8,
-                        "fp_full_sc": fp_sc,
-                        "res_full_sc": res_sc,
-                        "vd5_all": vd5,
-                        "vd1_all": vd1,
-                    },
-                    cache_root=_cache_hdd_path,
-                    scan_elapsed_sec=scan_elapsed,
-                )
-                _log(
-                    f"  [Stage 1 扫描特征缓存已落盘] {saved_path}（耗时={time.perf_counter()-t_save:.1f}s，后续跨系列研究可直接秒读）",
-                    log_fn,
-                )
+                # Stage 2 对以下 9 个扫描数组全程只读不改写，后台线程与 u16_bank 预热及 Stage 2 并行落盘
+                _bg_save_arrays = {
+                    "ic5_b10": ic5_b10,
+                    "ic5_c2": ic5_c2,
+                    "ic1_b10": ic1_b10,
+                    "ic1_c2": ic1_c2,
+                    "fp_full_i8": fp_i8,
+                    "fp_full_sc": fp_sc,
+                    "res_full_sc": res_sc,
+                    "vd5_all": vd5,
+                    "vd1_all": vd1,
+                }
+
+                def _bg_save_worker(
+                    _mod=_cache_mod,
+                    _ename=_cache_entry_name,
+                    _sp=save_spec,
+                    _arrs=_bg_save_arrays,
+                    _root=_cache_hdd_path,
+                    _sel=scan_elapsed,
+                ) -> None:
+                    t_save = time.perf_counter()
+                    try:
+                        saved_path = _mod.save_scan_cache(
+                            _ename,
+                            _sp,
+                            _arrs,
+                            cache_root=_root,
+                            scan_elapsed_sec=_sel,
+                        )
+                        _log(
+                            f"  [Stage 1 扫描特征缓存后台落盘完成] {saved_path}（耗时={time.perf_counter()-t_save:.1f}s，后续跨系列研究可直接秒读）",
+                            log_fn,
+                        )
+                    except BaseException as exc:
+                        _bg_save_err.append(exc)
+                        _log(f"  [Stage 1 扫描特征缓存后台落盘失败] {type(exc).__name__}: {exc}", log_fn)
+
+                _bg_save_thread = threading.Thread(target=_bg_save_worker, name="scan_cache_bg_save", daemon=False)
+                _bg_save_thread.start()
+                _log("  [Stage 1 扫描特征缓存已转入后台异步落盘] 主线程继续 u16_bank 预热与 Stage 2 筛选...", log_fn)
 
         # 构建轨道掩码 + 预热 Top-slab_cap 内存 u16_bank
         idx_all = np.arange(m_tot, dtype=np.int64)
@@ -2731,7 +3063,7 @@ def screen_super_v2_or_ext_from_context(
         results_by_gap: dict[str, dict] = {}
         precomputed_by_gap: dict[str, dict] = {}
 
-        for g in gap_list:
+        for g_idx, g in enumerate(gap_list):
             g_tag = "sf5" if g == 5 else "sf1"
             ic_10_g = ic5_b10 if g == 5 else ic1_b10
             ic_c2_g = ic5_c2 if g == 5 else ic1_c2
@@ -2800,26 +3132,42 @@ def screen_super_v2_or_ext_from_context(
                         v11_adi = compute_view_scores_batch_chunked(ic10_w, vd_w, fpi8_w, fpsc_w, ressc_w, tmeta_scan, "antidecay_ic", gap=g)
                         m5_11 = build_h1h2_proxy_multi5_strided(ic10_w, stride=proxy_stride)
 
-                        cands_11 = []
-                        for trk_nm, t_mask in tmasks_work.items():
-                            cands_11.extend(assemble_track_v2(lib, n_raw_work, m_work, ctx_work, v11_ew, tmeta_verif, fc_ar, trk_nm, t_mask, k_core_eff, gap=g, obj_kind="blend50_full_ewma2p5", ic_proxy_multi5=m5_11, proxy_ir_sqrt=proxy_ir_sqrt, ortho_power=0.0, lineage_mgr=lineage_mgr))
-                            cands_11.extend(assemble_track_v2(lib, n_raw_work, m_work, ctx_work, v11_adg, tmeta_verif, fc_ar, trk_nm, t_mask, 14, gap=g, obj_kind="antidecay_geom", ic_proxy_multi5=None, ortho_power=0.0, lineage_mgr=lineage_mgr))
-                            cands_11.extend(assemble_track_v2(lib, n_raw_work, m_work, ctx_work, v11_adi, tmeta_verif, fc_ar, trk_nm, t_mask, 14, gap=g, obj_kind="antidecay_ic", ic_proxy_multi5=None, ortho_power=0.0, lineage_mgr=lineage_mgr))
-                            cands_11.extend(assemble_track_v2(lib, n_raw_work, m_work, ctx_work, v11_ew, tmeta_verif, fc_ar, trk_nm, t_mask, 32, gap=g, obj_kind="blend50_full_ewma2p5", ic_proxy_multi5=m5_11, proxy_ir_sqrt=proxy_ir_sqrt, ortho_power=0.65, lineage_mgr=lineage_mgr))
-                        del m5_11, v11_ew, v11_adg, v11_adi
-                        _trim_malloc()
-
-                        cands_14 = []
+                        v14_ew = None
+                        m5_14 = None
                         if icc2_w is not None:
                             v14_ew = compute_view_scores_batch_chunked(icc2_w, vd_w, fpi8_w, fpsc_w, ressc_w, tmeta_scan, "blend50_full_ewma2p5", gap=g)
                             m5_14 = build_h1h2_proxy_multi5_strided(icc2_w, stride=proxy_stride)
-                            for trk_nm, t_mask in tmasks_work.items():
-                                cands_14.extend(assemble_track_v2(lib, n_raw_work, m_work, ctx_c2_sc, v14_ew, tmeta_verif, fc_ar, trk_nm, t_mask, 40, gap=g, obj_kind="blend50_full_ewma2p5", ic_proxy_multi5=m5_14, proxy_ir_sqrt=proxy_ir_sqrt, ortho_power=0.0, lineage_mgr=lineage_mgr))
-                                cands_14.extend(assemble_track_v2(lib, n_raw_work, m_work, ctx_c2_sc, v14_ew, tmeta_verif, fc_ar, trk_nm, t_mask, 22, gap=g, obj_kind="blend50_full_ewma2p5", ic_proxy_multi5=m5_14, proxy_ir_sqrt=proxy_ir_sqrt, ortho_power=0.65, lineage_mgr=lineage_mgr))
-                            del m5_14, v14_ew
-                            _trim_malloc()
+
+                        # 同轨道分组执行：每条轨道连续跑完 4 个 cands_11 + 2 个 cands_14 最大化 face_slab/u16_bank 命中率，
+                        # 结束后严格按原 cands_11 顺序 + cands_14 顺序拼回，与原版 100% 逐位一致
+                        cands_11_by_trk: dict[str, list] = {}
+                        cands_14_by_trk: dict[str, list] = {}
+                        for trk_nm, t_mask in tmasks_work.items():
+                            c11_t = []
+                            c11_t.extend(assemble_track_v2(lib, n_raw_work, m_work, ctx_work, v11_ew, tmeta_verif, fc_ar, trk_nm, t_mask, k_core_eff, gap=g, obj_kind="blend50_full_ewma2p5", ic_proxy_multi5=m5_11, proxy_ir_sqrt=proxy_ir_sqrt, ortho_power=0.0, lineage_mgr=lineage_mgr))
+                            c11_t.extend(assemble_track_v2(lib, n_raw_work, m_work, ctx_work, v11_adg, tmeta_verif, fc_ar, trk_nm, t_mask, 14, gap=g, obj_kind="antidecay_geom", ic_proxy_multi5=None, ortho_power=0.0, lineage_mgr=lineage_mgr))
+                            c11_t.extend(assemble_track_v2(lib, n_raw_work, m_work, ctx_work, v11_adi, tmeta_verif, fc_ar, trk_nm, t_mask, 14, gap=g, obj_kind="antidecay_ic", ic_proxy_multi5=None, ortho_power=0.0, lineage_mgr=lineage_mgr))
+                            c11_t.extend(assemble_track_v2(lib, n_raw_work, m_work, ctx_work, v11_ew, tmeta_verif, fc_ar, trk_nm, t_mask, 32, gap=g, obj_kind="blend50_full_ewma2p5", ic_proxy_multi5=m5_11, proxy_ir_sqrt=proxy_ir_sqrt, ortho_power=0.65, lineage_mgr=lineage_mgr))
+                            cands_11_by_trk[trk_nm] = c11_t
+
+                            if v14_ew is not None:
+                                c14_t = []
+                                c14_t.extend(assemble_track_v2(lib, n_raw_work, m_work, ctx_c2_sc, v14_ew, tmeta_verif, fc_ar, trk_nm, t_mask, 40, gap=g, obj_kind="blend50_full_ewma2p5", ic_proxy_multi5=m5_14, proxy_ir_sqrt=proxy_ir_sqrt, ortho_power=0.0, lineage_mgr=lineage_mgr))
+                                c14_t.extend(assemble_track_v2(lib, n_raw_work, m_work, ctx_c2_sc, v14_ew, tmeta_verif, fc_ar, trk_nm, t_mask, 22, gap=g, obj_kind="blend50_full_ewma2p5", ic_proxy_multi5=m5_14, proxy_ir_sqrt=proxy_ir_sqrt, ortho_power=0.65, lineage_mgr=lineage_mgr))
+                                cands_14_by_trk[trk_nm] = c14_t
+
+                        del m5_11, v11_ew, v11_adg, v11_adi, m5_14, v14_ew
+                        _trim_malloc()
+
+                        cands_11 = []
+                        cands_14 = []
+                        for trk_nm in tmasks_work.keys():
+                            cands_11.extend(cands_11_by_trk[trk_nm])
+                            if trk_nm in cands_14_by_trk:
+                                cands_14.extend(cands_14_by_trk[trk_nm])
                         cands_dual = deduplicate_tagged_cands(cands_11 + cands_14)
                     finally:
+                        fc_ar.release()
                         del fc_ar
                         _trim_malloc()
 
@@ -2832,7 +3180,7 @@ def screen_super_v2_or_ext_from_context(
                     prov_asym = prov_work.with_asym(True)
                     stats_g = eval_pool_grand_stats_gap(
                         lib, prov_asym, ctx_work, tmeta_bt, bkt_t3, [sq for _, sq in cands_for_eval],
-                        gap=g, use_turn3_b50=True, chunk_size=128, log_fn=log_fn,
+                        gap=g, use_turn3_b50=True, chunk_size=64, log_fn=log_fn,
                     )
                     # V2 挑团策略（默认简单三趟贪心；开启 super_v2_full / super_v2_portfolio_opt 时升级为组合优化 + 2-Opt 一对一换人）
                     if use_o3:
@@ -2854,9 +3202,13 @@ def screen_super_v2_or_ext_from_context(
                         gate_g["hbs_stage1_audit"] = hbs_bundle["stage1_audit"]
                         gate_g["hbs_virtual_audit"] = hbs_adopt
 
-                    raw_kp1 = materialize_squads_full(lib, ctx_work, prov_asym, bkt_t3, sel_g, use_turn3_b50=True)
                     a3_rescues = None
-                    if super_a3_experimental and icc2_w is not None:
+                    need_a3_g = bool(super_a3_experimental and icc2_w is not None)
+                    if need_a3_g or not skip_precompute_mat:
+                        raw_kp1 = materialize_squads_full(lib, ctx_work, prov_asym, bkt_t3, sel_g, use_turn3_b50=True)
+                    else:
+                        raw_kp1 = None
+                    if need_a3_g and raw_kp1 is not None:
                         raw_kp1, a3_rescues, a3_audit = enhance_squads_with_a3(
                             lib, ctx_work, prov_work, raw_kp1, sel_g,
                             ic10_w, icc2_w, fpi8_w, fpsc_w, vd_w, n_raw, a3_cfg,
@@ -2870,16 +3222,18 @@ def screen_super_v2_or_ext_from_context(
                         use_markowitz=use_w5, use_portfolio_opt=use_o3,
                         lineage_mgr=lineage_mgr, a3_rescues=a3_rescues, a3_cfg=a3_cfg,
                     )
-                    sel_names, base_names, desc_map = format_v2_names_and_descriptions(recs_g, g_tag)
-                    mats_g = np.ascontiguousarray(raw_kp1[: len(sel_g)], dtype=np.float32)
-                    del raw_kp1
                     results_by_gap[f"gap{g}"] = {"summary": gate_g, "squads": recs_g}
-                    precomputed_by_gap[f"gap{g}"] = {
-                        "selected_names": sel_names,
-                        "base_names": base_names,
-                        "descriptions": desc_map,
-                        "matrices": mats_g,
-                    }
+                    if not skip_precompute_mat and raw_kp1 is not None:
+                        sel_names, base_names, desc_map = format_v2_names_and_descriptions(recs_g, g_tag)
+                        mats_g = np.ascontiguousarray(raw_kp1[: len(sel_g)], dtype=np.float32)
+                        precomputed_by_gap[f"gap{g}"] = {
+                            "selected_names": sel_names,
+                            "base_names": base_names,
+                            "descriptions": desc_map,
+                            "matrices": mats_g,
+                        }
+                    if raw_kp1 is not None:
+                        del raw_kp1
                 finally:
                     if hbs_bundle is not None and hbs_bundle.get("n_virt", 0) > 0:
                         u16_bank.unpin_all()
@@ -2894,6 +3248,7 @@ def screen_super_v2_or_ext_from_context(
                 lineage_mgr = None
                 roles_g: list[str] | None = None
                 try:
+                    need_a3_b = bool(super_a3_experimental and ic_c2_g is not None)
                     if use_hbs_g:
                         hbs_bundle = prepare_hbs_virtuals_for_b0(
                             f"{disp}/gap{g}", lib, u16_bank, ctx_work,
@@ -2913,12 +3268,16 @@ def screen_super_v2_or_ext_from_context(
                             hbs_bundle["virt_defs"], hbs_bundle["virt_u_g5"],
                             lineage_mode=hbs_cfg.lineage_mode, k_final=k_final,
                         )
-                        all_t = np.arange(t_len, dtype=np.int32)
-                        raw_k = materialize_hybrid_squads(
-                            lib, u16_bank, ctx_work, [sq for _, sq in sel_g], n_raw, hbs_bundle["virt_defs"], all_t
-                        )
-                        raw_kp1 = pack_raw_k_p1(raw_k)
-                        del raw_k
+                        need_a3_b = bool(super_a3_experimental and icc2_w is not None)
+                        if need_a3_b or not skip_precompute_mat:
+                            all_t = np.arange(t_len, dtype=np.int32)
+                            raw_k = materialize_hybrid_squads(
+                                lib, u16_bank, ctx_work, [sq for _, sq in sel_g], n_raw, hbs_bundle["virt_defs"], all_t
+                            )
+                            raw_kp1 = pack_raw_k_p1(raw_k)
+                            del raw_k
+                        else:
+                            raw_kp1 = None
                         if lineage_mgr is not None:
                             hbs_adopt, _ = lineage_mgr.audit_virtual_adoption_v2(sel_g, raw_names, ALL_NEW_SLOTS_43, roles=roles_g)
                             summ_g["hbs_stage1_audit"] = hbs_bundle["stage1_audit"]
@@ -2950,10 +3309,13 @@ def screen_super_v2_or_ext_from_context(
                             for r in recs_b0
                         ]
                         roles_g = [str(r.get("role", "B0_Hybrid")) for r in recs_b0]
-                        raw_kp1 = materialize_squads_full(lib, ctx_work, provider_linear, None, sel_g, use_turn3_b50=False)
+                        if need_a3_b or not skip_precompute_mat:
+                            raw_kp1 = materialize_squads_full(lib, ctx_work, provider_linear, None, sel_g, use_turn3_b50=False)
+                        else:
+                            raw_kp1 = None
 
                     a3_rescues = None
-                    if super_a3_experimental and icc2_w is not None:
+                    if need_a3_b and raw_kp1 is not None:
                         raw_kp1, a3_rescues, a3_audit = enhance_squads_with_a3(
                             lib, ctx_work, provider_linear, raw_kp1, sel_g,
                             ic10_w, icc2_w, fpi8_w, fpsc_w, vd_w, n_raw, a3_cfg,
@@ -2966,16 +3328,18 @@ def screen_super_v2_or_ext_from_context(
                         super_hbs_experimental=bool(lineage_mgr is not None), lineage_mgr=lineage_mgr,
                         a3_rescues=a3_rescues, a3_cfg=a3_cfg, roles=roles_g,
                     )
-                    sel_names, base_names, desc_map = format_v2_names_and_descriptions(recs_g, g_tag)
-                    mats_g = np.ascontiguousarray(raw_kp1[: len(sel_g)], dtype=np.float32)
-                    del raw_kp1
                     results_by_gap[f"gap{g}"] = {"summary": summ_g, "squads": recs_g}
-                    precomputed_by_gap[f"gap{g}"] = {
-                        "selected_names": sel_names,
-                        "base_names": base_names,
-                        "descriptions": desc_map,
-                        "matrices": mats_g,
-                    }
+                    if not skip_precompute_mat and raw_kp1 is not None:
+                        sel_names, base_names, desc_map = format_v2_names_and_descriptions(recs_g, g_tag)
+                        mats_g = np.ascontiguousarray(raw_kp1[: len(sel_g)], dtype=np.float32)
+                        precomputed_by_gap[f"gap{g}"] = {
+                            "selected_names": sel_names,
+                            "base_names": base_names,
+                            "descriptions": desc_map,
+                            "matrices": mats_g,
+                        }
+                    if raw_kp1 is not None:
+                        del raw_kp1
                 finally:
                     if hbs_bundle is not None and hbs_bundle.get("n_virt", 0) > 0:
                         u16_bank.unpin_all()
@@ -2983,6 +3347,16 @@ def screen_super_v2_or_ext_from_context(
                         hbs_bundle.clear()
                         gc.collect()
                         _trim_malloc()
+
+            # gap5 -> gap1 切换前，确认后台落盘已完成并安全释放不再需要的 gap5 扫描数组，降低 gap1 阶段内存峰值
+            if g == 5 and (5 not in gap_list[g_idx + 1 :]) and (len(gap_list[g_idx + 1 :]) > 0):
+                _wait_bg_save(raise_on_error=True)
+                ic_10_g = ic_c2_g = vd_g = None
+                ic5_b10 = ic5_c2 = vd5 = None
+                gc.collect()
+                _trim_malloc()
+
+        _wait_bg_save(raise_on_error=True)
 
         return {
             "disp": disp,
@@ -3001,6 +3375,7 @@ def screen_super_v2_or_ext_from_context(
             **results_by_gap,
         }
     finally:
+        _wait_bg_save(raise_on_error=False)
         if u16_bank is not None:
             u16_bank.clear()
         try:
@@ -3097,8 +3472,8 @@ def materialize_super_v2_recipes_from_store(
 
     lib = load_super_factor_cdll(n_threads=n_threads)
     n_u = len(uniq_raw_names)
-    raw_u16 = np.empty((n_u, t_len, n_stocks), dtype=np.uint16)
-    fold_u16 = np.empty((n_u, t_len, n_stocks), dtype=np.uint16)
+    raw_u16 = _madvise_nohugepage(np.empty((n_u, t_len, n_stocks), dtype=np.uint16))
+    fold_u16 = _madvise_nohugepage(np.empty((n_u, t_len, n_stocks), dtype=np.uint16))
 
     stride_s = 16
     stocks_flat = np.zeros((n_stocks, stride_s), dtype=np.uint8)
@@ -3126,77 +3501,155 @@ def materialize_super_v2_recipes_from_store(
     bkt_t3 = build_turnover_quantile_buckets(dates_i32, stocks_arr, tradable, style_vars_dir) if need_turn3 else None
     win_u8 = np.ascontiguousarray(win_len_turn, dtype=np.uint8)
     all_t = np.arange(t_len, dtype=np.int32)
+    has_b0_into = hasattr(lib, "sf_materialize_faces_u16_into_slots")
+    has_b1_into = hasattr(lib, "sf_v2_materialize_new43_faces_into_slots")
 
-    def _mat_member_list(mb_list: list[dict], asym_bot16: bool) -> np.ndarray:
-        """物化单团成员列表为 (L, T, N) float32（同时支持原生 Block0 / Block1 与 HBS 虚拟伴星）。"""
-        l_m = len(mb_list)
-        out_u = np.empty((l_m, t_len, n_stocks), dtype=np.float32)
-        b0_pos, b0_specs = [], []
-        b1_pos, b1_specs = [], []
-        v_pos, v_mbs = [], []
-        for idx_m, mb in enumerate(mb_list):
-            if mb.get("is_virtual"):
-                v_pos.append(idx_m)
-                v_mbs.append(mb)
-            elif int(mb.get("block", 0)) == 1:
-                b1_pos.append(idx_m)
-                b1_specs.append((raw_name_to_local[str(mb["raw_name"])], int(mb["slot_id"]), int(mb["sign"])))
-            else:
-                b0_pos.append(idx_m)
-                b0_specs.append((raw_name_to_local[str(mb["raw_name"])], int(mb["var_id"]), int(mb["slot_id"]), int(mb["sign"])))
-
-        if b0_pos:
-            sp0 = np.ascontiguousarray(np.asarray(b0_specs, dtype=np.int32))
-            u0 = np.empty((len(b0_pos), t_len, n_stocks), dtype=np.float32)
-            lib.sf_materialize_faces_u16(
-                ptr_u16(raw_u16), ptr_u16(fold_u16), n_u, t_len, n_stocks,
-                ptr_u8(win_u8), 0, ptr_i32(all_t), t_len,
-                None, 0, None, None, 0, None,
-                ptr_i32(sp0), len(b0_pos), ptr_f32(u0),
+    def _member_dedup_key(mb: dict, asym_bot16: bool) -> tuple:
+        if mb.get("is_virtual"):
+            sub_sig = tuple(
+                (_member_dedup_key(sb, False), float(np.float32(sb["weight"])))
+                for sb in mb["sub_members"]
             )
-            if asym_bot16:
-                lib.sf_v2_apply_asym_bot16_inplace(ptr_f32(u0), len(b0_pos) * t_len, n_stocks)
-            for j, dp in enumerate(b0_pos):
-                out_u[dp] = u0[j]
-            del u0
+            return ("v", sub_sig, int(mb["sign"]), bool(asym_bot16))
+        if int(mb.get("block", 0)) == 1:
+            return ("b1", raw_name_to_local[str(mb["raw_name"])], int(mb["slot_id"]), int(mb["sign"]), bool(asym_bot16))
+        return (
+            "b0",
+            raw_name_to_local[str(mb["raw_name"])],
+            int(mb["var_id"]),
+            int(mb["slot_id"]),
+            int(mb["sign"]),
+            bool(asym_bot16),
+        )
 
-        if b1_pos:
-            sp1 = np.ascontiguousarray(np.asarray(b1_specs, dtype=np.int32))
-            u1 = np.empty((len(b1_pos), t_len, n_stocks), dtype=np.float32)
-            rc = lib.sf_v2_materialize_new43_faces(
-                ptr_u16(raw_u16), ptr_u16(fold_u16), n_u, t_len, n_stocks,
-                ptr_i8(ind_mat), ptr_u8(win_u8), ptr_i32(all_t), t_len,
-                ptr_i32(sp1), len(b1_pos), 1 if asym_bot16 else 0, ptr_f32(u1),
-            )
-            if rc != 0:
-                raise RuntimeError(f"sf_v2_materialize_new43_faces failed rc={rc}")
-            for j, dp in enumerate(b1_pos):
-                out_u[dp] = u1[j]
-            del u1
+    def _batch_materialize_and_combine(squad_specs: list[tuple[list[dict], bool]]) -> np.ndarray:
+        """全局去重一次性批量物化全部团的成员面（Block0 / Block1 / HBS 虚拟伴星），再一次调 sf_combine_squads_from_uniq 合成。"""
+        n_sq_loc = len(squad_specs)
+        if n_sq_loc == 0:
+            return np.zeros((0, t_len, n_stocks), dtype=np.float32)
 
-        for dp, vmb in zip(v_pos, v_mbs):
-            sub_mbs = vmb["sub_members"]
-            sub_u = _mat_member_list(sub_mbs, asym_bot16=False)
-            n_sub = len(sub_mbs)
-            offs = np.array([0, n_sub], dtype=np.int32)
-            u_idx = np.arange(n_sub, dtype=np.int32)
-            w_sub = np.array([float(sb["weight"]) for sb in sub_mbs], dtype=np.float32)
-            v_comb = np.empty((2, t_len, n_stocks), dtype=np.float32)
-            lib.sf_combine_squads_from_uniq(
-                ptr_f32(sub_u), n_sub, t_len, n_stocks,
-                ptr_i32(offs), ptr_i32(u_idx), ptr_f32(w_sub), 1, ptr_f32(v_comb),
-            )
-            del sub_u
-            v_arr = np.ascontiguousarray(v_comb[:1], dtype=np.float32)
+        key_to_uid: dict[tuple, int] = {}
+        b0_groups: dict[bool, tuple[list[int], list[tuple[int, int, int, int]]]] = {
+            False: ([], []),
+            True: ([], []),
+        }
+        b1_groups: dict[bool, tuple[list[int], list[tuple[int, int, int]]]] = {
+            False: ([], []),
+            True: ([], []),
+        }
+        v_entries: list[tuple[int, dict, bool]] = []
+
+        offs = np.zeros(n_sq_loc + 1, dtype=np.int32)
+        ui_l: list[int] = []
+        w_l: list[float] = []
+
+        for gi, (mb_list, asym_flag) in enumerate(squad_specs):
+            offs[gi] = len(ui_l)
+            asym_b = bool(asym_flag)
+            for mb in mb_list:
+                dk = _member_dedup_key(mb, asym_b)
+                uid = key_to_uid.get(dk)
+                if uid is None:
+                    uid = len(key_to_uid)
+                    key_to_uid[dk] = uid
+                    if mb.get("is_virtual"):
+                        v_entries.append((uid, mb, asym_b))
+                    elif int(mb.get("block", 0)) == 1:
+                        ds_l, sp_l = b1_groups[asym_b]
+                        ds_l.append(uid)
+                        sp_l.append((raw_name_to_local[str(mb["raw_name"])], int(mb["slot_id"]), int(mb["sign"])))
+                    else:
+                        ds_l, sp_l = b0_groups[asym_b]
+                        ds_l.append(uid)
+                        sp_l.append(
+                            (raw_name_to_local[str(mb["raw_name"])], int(mb["var_id"]), int(mb["slot_id"]), int(mb["sign"]))
+                        )
+                ui_l.append(uid)
+                w_l.append(float(mb["weight"]))
+        offs[n_sq_loc] = len(ui_l)
+
+        l_u = len(key_to_uid)
+        if l_u == 0:
+            return np.full((n_sq_loc, t_len, n_stocks), np.nan, dtype=np.float32)
+
+        u_uniq = _madvise_nohugepage(np.empty((l_u, t_len, n_stocks), dtype=np.float32))
+        for asym_b in (False, True):
+            asym_i32 = 1 if asym_b else 0
+            b0_ds, b0_sp = b0_groups[asym_b]
+            if b0_sp:
+                sp0 = np.ascontiguousarray(np.asarray(b0_sp, dtype=np.int32))
+                if has_b0_into:
+                    ds0 = np.ascontiguousarray(np.asarray(b0_ds, dtype=np.int32))
+                    rc0 = lib.sf_materialize_faces_u16_into_slots(
+                        ptr_u16(raw_u16), ptr_u16(fold_u16), n_u, t_len, n_stocks,
+                        ptr_u8(win_u8), ptr_i32(all_t), t_len,
+                        ptr_i32(sp0), ptr_i32(ds0), len(b0_sp), l_u, asym_i32, ptr_f32(u_uniq),
+                    )
+                    if rc0 != 0:
+                        raise RuntimeError(f"sf_materialize_faces_u16_into_slots failed rc={rc0}")
+                else:
+                    u0 = _madvise_nohugepage(np.empty((len(b0_sp), t_len, n_stocks), dtype=np.float32))
+                    lib.sf_materialize_faces_u16(
+                        ptr_u16(raw_u16), ptr_u16(fold_u16), n_u, t_len, n_stocks,
+                        ptr_u8(win_u8), 0, ptr_i32(all_t), t_len,
+                        None, 0, None, None, 0, None,
+                        ptr_i32(sp0), len(b0_sp), ptr_f32(u0),
+                    )
+                    if asym_b:
+                        lib.sf_v2_apply_asym_bot16_inplace(ptr_f32(u0), len(b0_sp) * t_len, n_stocks)
+                    for j, dp in enumerate(b0_ds):
+                        u_uniq[dp] = u0[j]
+                    del u0
+
+            b1_ds, b1_sp = b1_groups[asym_b]
+            if b1_sp:
+                assert ind_mat is not None, "物化 Block 1 新 43 面需要申万一级行业矩阵 ind_mat"
+                sp1 = np.ascontiguousarray(np.asarray(b1_sp, dtype=np.int32))
+                if has_b1_into:
+                    ds1 = np.ascontiguousarray(np.asarray(b1_ds, dtype=np.int32))
+                    rc1 = lib.sf_v2_materialize_new43_faces_into_slots(
+                        ptr_u16(raw_u16), ptr_u16(fold_u16), ptr_i8(ind_mat), n_u, t_len, n_stocks,
+                        ptr_u8(win_u8), ptr_i32(all_t), t_len,
+                        ptr_i32(sp1), ptr_i32(ds1), len(b1_sp), l_u, asym_i32, ptr_f32(u_uniq),
+                    )
+                    if rc1 != 0:
+                        raise RuntimeError(f"sf_v2_materialize_new43_faces_into_slots failed rc={rc1}")
+                else:
+                    u1 = _madvise_nohugepage(np.empty((len(b1_sp), t_len, n_stocks), dtype=np.float32))
+                    rc1 = lib.sf_v2_materialize_new43_faces(
+                        ptr_u16(raw_u16), ptr_u16(fold_u16), n_u, t_len, n_stocks,
+                        ptr_i8(ind_mat), ptr_u8(win_u8), ptr_i32(all_t), t_len,
+                        ptr_i32(sp1), len(b1_sp), asym_i32, ptr_f32(u1),
+                    )
+                    if rc1 != 0:
+                        raise RuntimeError(f"sf_v2_materialize_new43_faces failed rc={rc1}")
+                    for j, dp in enumerate(b1_ds):
+                        u_uniq[dp] = u1[j]
+                    del u1
+
+        if v_entries:
+            v_comb = _batch_materialize_and_combine([(vmb["sub_members"], False) for _, vmb, _ in v_entries])
+            standardize_rank_rows_3d_inplace(v_comb)
+            for vi, (dp, vmb, asym_b) in enumerate(v_entries):
+                v_row = v_comb[vi]
+                if int(vmb["sign"]) < 0:
+                    np.negative(v_row, out=v_row)
+                if asym_b:
+                    lib.sf_v2_apply_asym_bot16_inplace(ptr_f32(v_row), t_len, n_stocks)
+                u_uniq[dp] = v_row
             del v_comb
-            standardize_rank_rows_3d_inplace(v_arr)
-            if int(vmb["sign"]) < 0:
-                v_arr = -v_arr
-            if asym_bot16:
-                lib.sf_v2_apply_asym_bot16_inplace(ptr_f32(v_arr), t_len, n_stocks)
-            out_u[dp] = v_arr[0]
-            del v_arr
-        return out_u
+
+        ui_arr = np.ascontiguousarray(ui_l, dtype=np.int32)
+        w_arr = np.ascontiguousarray(w_l, dtype=np.float32)
+        raw_kp1 = _madvise_nohugepage(np.empty((n_sq_loc + 1, t_len, n_stocks), dtype=np.float32))
+        lib.sf_combine_squads_from_uniq(
+            ptr_f32(u_uniq), l_u, t_len, n_stocks,
+            ptr_i32(offs), ptr_i32(ui_arr), ptr_f32(w_arr), n_sq_loc, ptr_f32(raw_kp1),
+        )
+        del u_uniq
+        out_sq = _madvise_nohugepage(np.array(raw_kp1[:n_sq_loc], dtype=np.float32, copy=True))
+        del raw_kp1
+        return out_sq
 
     def _mat_horizon(rec_list: list[dict], gap_tag: str) -> dict:
         if not rec_list:
@@ -3204,45 +3657,22 @@ def materialize_super_v2_recipes_from_store(
                 "selected_names": [], "base_names": [], "descriptions": {},
                 "matrices": np.zeros((0, t_len, n_stocks), dtype=np.float32),
             }
-        n_sq = len(rec_list)
-        mats_f1 = np.empty((n_sq, t_len, n_stocks), dtype=np.float32)
         has_turn3 = any(any("Turn3B50" in t for t in (sq.get("post_transforms") or [])) for sq in rec_list)
         has_a3 = any(bool(sq.get("a3_rescue_members")) for sq in rec_list)
 
-        for gi, sq in enumerate(rec_list):
-            ptf = sq.get("post_transforms") or []
-            asym_on = any("AsymBot16" in t for t in ptf)
-            mbs = sq["members"]
-            u_m = _mat_member_list(mbs, asym_bot16=asym_on)
-            offs = np.array([0, len(mbs)], dtype=np.int32)
-            u_idx = np.arange(len(mbs), dtype=np.int32)
-            w_arr = np.array([float(mb["weight"]) for mb in mbs], dtype=np.float32)
-            tmp2 = np.empty((2, t_len, n_stocks), dtype=np.float32)
-            lib.sf_combine_squads_from_uniq(
-                ptr_f32(u_m), len(mbs), t_len, n_stocks,
-                ptr_i32(offs), ptr_i32(u_idx), ptr_f32(w_arr), 1, ptr_f32(tmp2),
-            )
-            mats_f1[gi] = tmp2[0]
-            del u_m, tmp2
+        f1_specs = [
+            (sq["members"], any("AsymBot16" in t for t in (sq.get("post_transforms") or [])))
+            for sq in rec_list
+        ]
+        mats_f1 = _batch_materialize_and_combine(f1_specs)
 
         if has_turn3 and bkt_t3 is not None:
-            mats_f1 = stratified_rank_3d(mats_f1, bkt_t3, tradable, 3, 0.50)
+            mats_f1_t3 = stratified_rank_3d(mats_f1, bkt_t3, tradable, 3, 0.50)
+            del mats_f1
+            mats_f1 = mats_f1_t3
 
         if has_a3:
-            mats_f2 = np.empty((n_sq, t_len, n_stocks), dtype=np.float32)
-            for gi, sq in enumerate(rec_list):
-                rmbs = sq["a3_rescue_members"]
-                u_r = _mat_member_list(rmbs, asym_bot16=False)
-                offs = np.array([0, len(rmbs)], dtype=np.int32)
-                u_idx = np.arange(len(rmbs), dtype=np.int32)
-                w_arr = np.array([float(mb["weight"]) for mb in rmbs], dtype=np.float32)
-                tmp2 = np.empty((2, t_len, n_stocks), dtype=np.float32)
-                lib.sf_combine_squads_from_uniq(
-                    ptr_f32(u_r), len(rmbs), t_len, n_stocks,
-                    ptr_i32(offs), ptr_i32(u_idx), ptr_f32(w_arr), 1, ptr_f32(tmp2),
-                )
-                mats_f2[gi] = tmp2[0]
-                del u_r, tmp2
+            mats_f2 = _batch_materialize_and_combine([(sq["a3_rescue_members"], False) for sq in rec_list])
             pre_b = str(rec_list[0].get("a3_pre_neu_basis", "coldv2"))
             top_p = float(rec_list[0].get("a3_top_pct", 0.20))
             style_q_pre = None

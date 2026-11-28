@@ -162,6 +162,12 @@ def load_super_factor_cdll(n_threads: int | None = None) -> ctypes.CDLL:
         lib.sf_load_and_rank_store_cols_u16.argtypes = [ctypes.c_void_p, i32_p, sz, u16_p, u16_p]
         lib.sf_load_and_rank_store_cols_u16.restype = i32_v
 
+        if hasattr(lib, "sf_load_and_rank_store_cols_into_slots_u16"):
+            lib.sf_load_and_rank_store_cols_into_slots_u16.argtypes = [
+                ctypes.c_void_p, i32_p, i32_p, sz, sz, u16_p, u16_p,
+            ]
+            lib.sf_load_and_rank_store_cols_into_slots_u16.restype = i32_v
+
         lib.sf_scan_store_double_buffered_top_u16.argtypes = [
             ctypes.c_void_p, ctypes.c_char_p, i32_p, sz, sz,
             u8_p, sz, sz, i32_v,
@@ -184,6 +190,13 @@ def load_super_factor_cdll(n_threads: int | None = None) -> ctypes.CDLL:
             i32_p, sz, f32_p,
         ]
         lib.sf_materialize_faces_u16.restype = None
+
+        if hasattr(lib, "sf_materialize_faces_u16_into_slots"):
+            lib.sf_materialize_faces_u16_into_slots.argtypes = [
+                u16_p, u16_p, sz, sz, sz,
+                u8_p, i32_p, sz, i32_p, i32_p, sz, sz, i32_v, f32_p,
+            ]
+            lib.sf_materialize_faces_u16_into_slots.restype = i32_v
 
         lib.sf_eval_squad_candidates_dual_ptrs.argtypes = [
             f32_pp, f32_p, sz,
@@ -238,6 +251,7 @@ def load_super_factor_cdll(n_threads: int | None = None) -> ctypes.CDLL:
             f32_p, sz, sz, sz,
             f32_p, f32_p, f32_p,
             i32_p, sz, sz, sz,
+            # out_top_ret / out_bot_ret / out_mkt_ew_ret / out_ratio 支持传 None（NULL 指针触发 IC-only 快路径）
             f64_p, f64_p, f64_p, f64_p, f32_p, f32_p,
         ]
         lib.sf_eval_tail_v4_exact_backtest.restype = None
@@ -266,6 +280,13 @@ def load_super_factor_cdll(n_threads: int | None = None) -> ctypes.CDLL:
             i32_p, sz, i32_p, sz, i32_v, f32_p,
         ]
         lib.sf_v2_materialize_new43_faces.restype = i32_v
+
+        if hasattr(lib, "sf_v2_materialize_new43_faces_into_slots"):
+            lib.sf_v2_materialize_new43_faces_into_slots.argtypes = [
+                u16_p, u16_p, i8_p, sz, sz, sz, u8_p,
+                i32_p, sz, i32_p, i32_p, sz, sz, i32_v, f32_p,
+            ]
+            lib.sf_v2_materialize_new43_faces_into_slots.restype = i32_v
 
         lib.sf_v2_apply_asym_bot16_inplace.argtypes = [f32_p, sz, sz]
         lib.sf_v2_apply_asym_bot16_inplace.restype = i32_v
@@ -397,34 +418,65 @@ def pairwise_ic_corr_matrix_strict(
     ic_mat_kt: np.ndarray,
     min_overlap_ratio: float = 0.5,
 ) -> tuple[np.ndarray, dict]:
-    """严格对齐有效交易日交集并检查两侧方差非零后计算 KxK IC 序列相关矩阵。"""
+    """严格对齐有效交易日交集并检查两侧方差非零后计算 KxK IC 序列相关矩阵（向量化矩阵乘法加速）。"""
     k, t_tot = ic_mat_kt.shape
     min_need = max(10, int(min_overlap_ratio * t_tot))
     c_mat = np.eye(k, dtype=np.float64)
-    arr = ic_mat_kt.astype(np.float64, copy=False)
-    fin = np.isfinite(arr)
-    for i in range(k):
-        xi = arr[i]
-        fi = fin[i]
-        if i + 1 >= k:
-            break
-        both = fin[i + 1 :] & fi[None, :]
-        n_c = both.sum(axis=1)
-        if int(n_c.min()) < min_need:
-            raise RuntimeError(f"IC矩阵配对交集不足: min_common={int(n_c.min())} < {min_need}")
-        x_sub = np.where(both, arr[i + 1 :], 0.0)
-        y_sub = np.where(both, xi[None, :], 0.0)
-        mx = x_sub.sum(axis=1, keepdims=True) / n_c[:, None]
-        my = y_sub.sum(axis=1, keepdims=True) / n_c[:, None]
-        xm = np.where(both, x_sub - mx, 0.0)
-        ym = np.where(both, y_sub - my, 0.0)
-        vx = np.sum(xm * xm, axis=1)
-        vy = np.sum(ym * ym, axis=1)
-        if np.any(vx <= 1e-12) or np.any(vy <= 1e-12):
-            raise RuntimeError("IC矩阵配对存在方差为0序列")
-        r_vec = np.sum(xm * ym, axis=1) / np.sqrt(vx * vy)
-        c_mat[i, i + 1 :] = r_vec
-        c_mat[i + 1 :, i] = r_vec
+    if k >= 2:
+        arr = ic_mat_kt.astype(np.float64, copy=False)
+        fin = np.isfinite(arr)
+        iu = np.triu_indices(k, k=1)
+
+        if bool(fin.all()):
+            if t_tot < min_need:
+                raise RuntimeError(f"IC矩阵配对交集不足: min_common={t_tot} < {min_need}")
+            xm = arr - np.mean(arr, axis=1, keepdims=True)
+            v = np.sum(xm * xm, axis=1)
+            if np.any(v <= 1e-12):
+                raise RuntimeError("IC矩阵配对存在方差为0序列")
+            u = xm / np.sqrt(v)[:, None]
+            c_mat = u @ u.T
+            c_mat = 0.5 * (c_mat + c_mat.T)
+            np.fill_diagonal(c_mat, 1.0)
+        elif bool(np.all(fin == fin[0:1, :])):
+            mask0 = fin[0]
+            n_c = int(mask0.sum())
+            if n_c < min_need:
+                raise RuntimeError(f"IC矩阵配对交集不足: min_common={n_c} < {min_need}")
+            sub = arr[:, mask0]
+            xm = sub - np.mean(sub, axis=1, keepdims=True)
+            v = np.sum(xm * xm, axis=1)
+            if np.any(v <= 1e-12):
+                raise RuntimeError("IC矩阵配对存在方差为0序列")
+            u = xm / np.sqrt(v)[:, None]
+            c_mat = u @ u.T
+            c_mat = 0.5 * (c_mat + c_mat.T)
+            np.fill_diagonal(c_mat, 1.0)
+        else:
+            m_f64 = fin.astype(np.float64)
+            n_mat = m_f64 @ m_f64.T
+            min_common = int(np.rint(np.min(n_mat[iu])))
+            if min_common < min_need:
+                raise RuntimeError(f"IC矩阵配对交集不足: min_common={min_common} < {min_need}")
+            row_cnt = np.maximum(fin.sum(axis=1, keepdims=True), 1)
+            x0 = np.where(fin, arr, 0.0)
+            row_mu = x0.sum(axis=1, keepdims=True) / row_cnt
+            xp = np.where(fin, arr - row_mu, 0.0)
+            sx = xp @ m_f64.T
+            sxx = (xp * xp) @ m_f64.T
+            sxy = xp @ xp.T
+
+            n_u = n_mat[iu]
+            sx_i = sx[iu]
+            sx_j = sx[(iu[1], iu[0])]
+            vx_u = sxx[iu] - (sx_i * sx_i) / n_u
+            vy_u = sxx[(iu[1], iu[0])] - (sx_j * sx_j) / n_u
+            if np.any(vx_u <= 1e-12) or np.any(vy_u <= 1e-12):
+                raise RuntimeError("IC矩阵配对存在方差为0序列")
+            cov_u = sxy[iu] - (sx_i * sx_j) / n_u
+            r_u = cov_u / np.sqrt(vx_u * vy_u)
+            c_mat[iu] = r_u
+            c_mat[(iu[1], iu[0])] = r_u
 
     abs_c = np.abs(c_mat).copy()
     np.fill_diagonal(abs_c, 0.0)
