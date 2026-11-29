@@ -1198,7 +1198,9 @@ pub fn compute_per_stock_streaming(
     let (t33, t67) = if !any_nan {
         arena.select_u64.select_nth_unstable(i67);
         let t67 = u64_key_to_f64(arena.select_u64[i67]);
-        arena.select_u64[..i67].select_nth_unstable(i33);
+        if i33 < i67 {
+            arena.select_u64[..i67].select_nth_unstable(i33);
+        }
         let t33 = u64_key_to_f64(arena.select_u64[i33]);
         (t33, t67)
     } else {
@@ -1206,7 +1208,9 @@ pub fn compute_per_stock_streaming(
         arena.select_f64.extend_from_slice(&arena.turnovers);
         arena.select_f64.select_nth_unstable_by(i67, cmp_f64_asc);
         let t67 = arena.select_f64[i67];
-        arena.select_f64[..i67].select_nth_unstable_by(i33, cmp_f64_asc);
+        if i33 < i67 {
+            arena.select_f64[..i67].select_nth_unstable_by(i33, cmp_f64_asc);
+        }
         let t33 = arena.select_f64[i33];
         (t33, t67)
     };
@@ -1218,7 +1222,9 @@ pub fn compute_per_stock_streaming(
     let i75 = 3 * (n - 1) / 4;
     arena.select_u64.select_nth_unstable(i50);
     let q50 = arena.select_u64[i50];
-    arena.select_u64[..i50].select_nth_unstable(i25);
+    if i25 < i50 {
+        arena.select_u64[..i50].select_nth_unstable(i25);
+    }
     let q25 = arena.select_u64[i25];
     if i75 > i50 {
         let off = i75 - (i50 + 1);
