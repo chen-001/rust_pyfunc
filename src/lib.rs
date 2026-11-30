@@ -1287,6 +1287,10 @@ fn rust_pyfunc(_py: Python, m: &PyModule) -> PyResult<()> {
         m
     )?)?;
     let _ = m.add_function(wrap_pyfunction!(
+        dagpath_metrics::py_dagpath_from_data,
+        m
+    )?)?;
+    let _ = m.add_function(wrap_pyfunction!(
         dagpath_metrics::py_dagpath_names,
         m
     )?)?;
@@ -1429,6 +1433,7 @@ fn rust_pyfunc(_py: Python, m: &PyModule) -> PyResult<()> {
         m
     )?)?;
     let _ = m.add_function(wrap_pyfunction!(relaynet_six_people::py_relaynet_six_people, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(relaynet_six_people::py_relaynet_six_people_from_data, m)?)?;
     let _ = m.add_function(wrap_pyfunction!(relaynet_six_people::py_relaynet_six_people_names, m)?)?;
     let _ = m.add_function(wrap_pyfunction!(
         cross_section_example_metrics::py_cross_section_example,
@@ -1456,6 +1461,7 @@ fn rust_pyfunc(_py: Python, m: &PyModule) -> PyResult<()> {
     )?)?;
 
     let _ = m.add_function(wrap_pyfunction!(dijkstra_metrics::py_dijkstra, m)?)?;
+    let _ = m.add_function(wrap_pyfunction!(dijkstra_metrics::py_dijkstra_from_data, m)?)?;
     let _ = m.add_function(wrap_pyfunction!(dijkstra_metrics::py_dijkstra_names, m)?)?;
     let _ = m.add_function(wrap_pyfunction!(relaynet_metrics::py_relaynet, m)?)?;
     let _ = m.add_function(wrap_pyfunction!(relaynet_metrics::py_relaynet_names, m)?)?;

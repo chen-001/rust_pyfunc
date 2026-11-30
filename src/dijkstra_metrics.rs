@@ -11,7 +11,10 @@
 //! 两套时间窗口（w8 = 30 分钟一格，w32 = 7.4 分钟一格）。
 //! 每个节点每套窗口固定输出 137 个量；价格档与相对开盘位置另加 6 个（共 143）。
 
-use crate::fast_csv_reader::{read_market_fast_inner, read_trade_fast_inner, MarketRecord, TradeRecord};
+use crate::fast_csv_reader::{
+    build_market_record, build_trade_record, read_market_fast_inner, read_trade_fast_inner,
+    MarketRecord, TradeRecord,
+};
 use pyo3::prelude::*;
 use rayon::prelude::*;
 use std::cmp::Ordering;
@@ -934,25 +937,11 @@ fn zscore_column(vals: &mut [f64]) {
     }
 }
 
-/// 核心：读一天全市场 → per-stock 建图求最短路 → 横截面 z-score → (codes, vals)。
-pub fn compute_dijkstra_full(date: i64) -> std::io::Result<(Vec<String>, Vec<f32>)> {
-    let codes = crate::data_paths::list_stock_codes(date, "transaction");
-    if codes.is_empty() {
-        return Err(std::io::Error::new(std::io::ErrorKind::NotFound,
-                                       format!("{date} 无股票范围")));
-    }
-
-    let features: Vec<Option<Vec<f64>>> = codes
-        .par_iter()
-        .map(|code| {
-            let raw_trades = read_trade_fast_inner(code, date, false, true, usize::MAX).ok()?;
-            let raw_market = read_market_fast_inner(code, date, false, true, usize::MAX).unwrap_or_default();
-            let trades: Vec<Tr> = raw_trades.iter().map(conv_trade).collect();
-            let market: Vec<Mk> = raw_market.iter().map(conv_market).collect();
-            per_stock(&trades, &market)
-        })
-        .collect();
-
+fn finalize_dijkstra_features(
+    codes: &[String],
+    features: Vec<Option<Vec<f64>>>,
+    label: &str,
+) -> std::io::Result<(Vec<String>, Vec<f32>)> {
     let mut valid_codes: Vec<String> = Vec::new();
     let mut matrix: Vec<Vec<f64>> = Vec::new();
     for (code, f) in codes.iter().zip(features.into_iter()) {
@@ -962,14 +951,18 @@ pub fn compute_dijkstra_full(date: i64) -> std::io::Result<(Vec<String>, Vec<f32
         }
     }
     if matrix.is_empty() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
-                                       format!("{date} 无有效股票")));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{label} 无有效股票"),
+        ));
     }
 
     for j in 0..N_FACTORS {
         let mut col: Vec<f64> = matrix.iter().map(|r| r[j]).collect();
         zscore_column(&mut col);
-        for (i, &v) in col.iter().enumerate() { matrix[i][j] = v; }
+        for (i, &v) in col.iter().enumerate() {
+            matrix[i][j] = v;
+        }
     }
 
     let mut vals: Vec<f32> = Vec::with_capacity(valid_codes.len() * N_FACTORS);
@@ -979,6 +972,31 @@ pub fn compute_dijkstra_full(date: i64) -> std::io::Result<(Vec<String>, Vec<f32
     Ok((valid_codes, vals))
 }
 
+/// 核心：读一天全市场 → per-stock 建图求最短路 → 横截面 z-score → (codes, vals)。
+pub fn compute_dijkstra_full(date: i64) -> std::io::Result<(Vec<String>, Vec<f32>)> {
+    let codes = crate::data_paths::list_stock_codes(date, "transaction");
+    if codes.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{date} 无股票范围"),
+        ));
+    }
+
+    let features: Vec<Option<Vec<f64>>> = codes
+        .par_iter()
+        .map(|code| {
+            let raw_trades = read_trade_fast_inner(code, date, false, true, usize::MAX).ok()?;
+            let raw_market =
+                read_market_fast_inner(code, date, false, true, usize::MAX).unwrap_or_default();
+            let trades: Vec<Tr> = raw_trades.iter().map(conv_trade).collect();
+            let market: Vec<Mk> = raw_market.iter().map(conv_market).collect();
+            per_stock(&trades, &market)
+        })
+        .collect();
+
+    finalize_dijkstra_features(&codes, features, &date.to_string())
+}
+
 // ============================================================
 // Python 入口
 // ============================================================
@@ -986,7 +1004,104 @@ pub fn compute_dijkstra_full(date: i64) -> std::io::Result<(Vec<String>, Vec<f32
 /// Python 单日：返回 (codes, vals)，每股 N_FACTORS 个值。
 #[pyfunction]
 pub fn py_dijkstra(py: Python<'_>, date: i64) -> PyResult<(Vec<String>, Vec<f32>)> {
+    let _ = py;
     compute_dijkstra_full(date)
+        .map_err(|e| pyo3::exceptions::PyIOError::new_err(format!("{e:?}")))
+}
+
+/// Python 单日全市场数组入口：直接接收逐笔与盘口数组列表，输出与 py_dijkstra(date) 逐位一致。
+#[pyfunction]
+pub fn py_dijkstra_from_data(
+    codes: Vec<String>,
+    trade_arrays: Vec<numpy::PyReadonlyArray2<f64>>,
+    market_arrays: Vec<numpy::PyReadonlyArray2<f64>>,
+) -> PyResult<(Vec<String>, Vec<f32>)> {
+    if codes.len() != trade_arrays.len() || codes.len() != market_arrays.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "长度不一致: codes={} trade_arrays={} market_arrays={}",
+            codes.len(),
+            trade_arrays.len(),
+            market_arrays.len()
+        )));
+    }
+    if codes.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut views = Vec::with_capacity(codes.len());
+    for (t_arr, m_arr) in trade_arrays.iter().zip(market_arrays.iter()) {
+        let t = t_arr.as_array();
+        let m = m_arr.as_array();
+        if t.ncols() != 7 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "trade_arrays 每只股票必须是 (n, 7)：exchtime_us, price, volume, turnover, flag, bid_order, ask_order",
+            ));
+        }
+        if m.ncols() != 46 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "market_arrays 每只股票必须是 (m, 46)：exchtime_us, last_prc, volume, turnover, total_ask_vol, total_bid_vol, ask_prc1..10, ask_vol1..10, bid_prc1..10, bid_vol1..10",
+            ));
+        }
+        views.push((t, m));
+    }
+
+    let features: Vec<Option<Vec<f64>>> = views
+        .par_iter()
+        .map(|(t, m)| {
+            let mut raw_trades = Vec::with_capacity(t.nrows());
+            for i in 0..t.nrows() {
+                let flag = t[[i, 4]] as i32;
+                if flag == 32 {
+                    continue;
+                }
+                if let Some(r) = build_trade_record(
+                    t[[i, 0]] as i64,
+                    t[[i, 1]] as f32,
+                    t[[i, 2]] as f32,
+                    t[[i, 3]] as f32,
+                    flag,
+                    t[[i, 5]] as i64,
+                    t[[i, 6]] as i64,
+                    true,
+                ) {
+                    raw_trades.push(r);
+                }
+            }
+            let mut raw_market = Vec::with_capacity(m.nrows());
+            for i in 0..m.nrows() {
+                let mut ask_prcs = [0.0f32; 10];
+                let mut ask_vols = [0.0f32; 10];
+                let mut bid_prcs = [0.0f32; 10];
+                let mut bid_vols = [0.0f32; 10];
+                for j in 0..10 {
+                    ask_prcs[j] = m[[i, 6 + j]] as f32;
+                    ask_vols[j] = m[[i, 16 + j]] as f32;
+                    bid_prcs[j] = m[[i, 26 + j]] as f32;
+                    bid_vols[j] = m[[i, 36 + j]] as f32;
+                }
+                if let Some(r) = build_market_record(
+                    m[[i, 0]] as i64,
+                    m[[i, 1]] as f32,
+                    m[[i, 2]] as f32,
+                    m[[i, 3]] as f32,
+                    m[[i, 4]] as f32,
+                    m[[i, 5]] as f32,
+                    ask_prcs,
+                    ask_vols,
+                    bid_prcs,
+                    bid_vols,
+                    false,
+                    true,
+                ) {
+                    raw_market.push(r);
+                }
+            }
+            let trades: Vec<Tr> = raw_trades.iter().map(conv_trade).collect();
+            let market: Vec<Mk> = raw_market.iter().map(conv_market).collect();
+            per_stock(&trades, &market)
+        })
+        .collect();
+
+    finalize_dijkstra_features(&codes, features, "from_data")
         .map_err(|e| pyo3::exceptions::PyIOError::new_err(format!("{e:?}")))
 }
 

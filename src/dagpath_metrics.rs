@@ -1,7 +1,7 @@
 //! 逐笔跳跃DAG最短路因子族（dagpath）：序列×边算子×子序列×K×λ 全网格 + 路径交互。
 //! 只含 O(n) 边：abs / sgn / hop（up/dn/msg/mix 四种 O(n*K) 边留 sandbox 版本）。
 //! 单股单日输入 → 固定 OUT_LEN 列输出，缺数据的格子填 NaN。
-use crate::fast_csv_reader::{read_trade_fast_inner, TradeRecord};
+use crate::fast_csv_reader::{build_trade_record, read_trade_fast_inner, TradeRecord};
 use pyo3::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -490,22 +490,59 @@ pub fn dagpath_names() -> Vec<String> {
 
 pub const OUT_LEN: usize = 17384;
 
-/// 核心唯一真相源：单股单日 → 固定 OUT_LEN 列
-pub fn compute_dagpath_full(code: &str, date: i64) -> std::io::Result<Vec<f32>> {
-    let tr = read_trade_fast_inner(code, date, false, true, usize::MAX)?;
-    let feats = per_stock(&tr);
+fn compute_dagpath_from_records(tr: &[TradeRecord]) -> Vec<f32> {
+    let feats = per_stock(tr);
     let names = dagpath_names();
     let mut out = vec![f32::NAN; OUT_LEN];
     for (i, n) in names.iter().enumerate() {
-        if let Some(&v) = feats.get(n) { out[i] = v as f32; }
+        if let Some(&v) = feats.get(n) {
+            out[i] = v as f32;
+        }
     }
-    Ok(out)
+    out
+}
+
+/// 核心唯一真相源：单股单日 → 固定 OUT_LEN 列
+pub fn compute_dagpath_full(code: &str, date: i64) -> std::io::Result<Vec<f32>> {
+    let tr = read_trade_fast_inner(code, date, false, true, usize::MAX)?;
+    Ok(compute_dagpath_from_records(&tr))
 }
 
 #[pyfunction]
 pub fn py_dagpath(_py: Python<'_>, code: &str, date: i64) -> PyResult<Vec<f32>> {
     compute_dagpath_full(code, date)
         .map_err(|e| pyo3::exceptions::PyIOError::new_err(format!("{:?}", e)))
+}
+
+/// Python 单股单日数组入口：接收 (n, 7) float64 逐笔数组，输出与 py_dagpath(code, date) 逐位一致。
+#[pyfunction]
+pub fn py_dagpath_from_data(trade_arrays: numpy::PyReadonlyArray2<f64>) -> PyResult<Vec<f32>> {
+    let t = trade_arrays.as_array();
+    if t.ncols() != 7 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "trade_arrays 必须是 (n, 7)：exchtime_us, price, volume, turnover, flag, bid_order, ask_order",
+        ));
+    }
+    let mut tr = Vec::with_capacity(t.nrows());
+    for i in 0..t.nrows() {
+        let flag = t[[i, 4]] as i32;
+        if flag == 32 {
+            continue;
+        }
+        if let Some(r) = build_trade_record(
+            t[[i, 0]] as i64,
+            t[[i, 1]] as f32,
+            t[[i, 2]] as f32,
+            t[[i, 3]] as f32,
+            flag,
+            t[[i, 5]] as i64,
+            t[[i, 6]] as i64,
+            true,
+        ) {
+            tr.push(r);
+        }
+    }
+    Ok(compute_dagpath_from_records(&tr))
 }
 
 #[pyfunction]

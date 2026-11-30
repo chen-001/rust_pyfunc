@@ -18,7 +18,7 @@
 //! 与 dijkstra_metrics（单股内部图）的关系：那个把一只股票的逐笔分桶当节点；
 //! 本模块把"一只股票"当节点，研究跨股票的信息传导结构，是不同粒度。
 
-use crate::fast_csv_reader::read_trade_fast_inner;
+use crate::fast_csv_reader::{build_market_record, build_trade_record, read_trade_fast_inner};
 use crate::yupei_dist::compute::day_start_us_of;
 use ndarray::Array2;
 use once_cell::sync::Lazy;
@@ -3266,6 +3266,19 @@ fn compute_relaynet_inner(date: i64) -> std::io::Result<(Vec<String>, Vec<f32>)>
         .map(|&x| x as i64)
         .collect::<Vec<i64>>();
 
+    compute_relaynet_from_preps(codes, preps, inds)
+}
+
+fn compute_relaynet_from_preps(
+    codes: Vec<String>,
+    preps: Vec<Option<StockPrep>>,
+    inds: Vec<i64>,
+) -> std::io::Result<(Vec<String>, Vec<f32>)> {
+    let n = codes.len();
+    if n == 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::Other, "无有效股票"));
+    }
+
     // ---- 2. 矩阵 ----
     let mut r30 = Array2::<f64>::zeros((N_CELL, n));
     let mut o30 = Array2::<f64>::zeros((N_CELL, n));
@@ -4006,6 +4019,114 @@ fn spec_n_factors(sp: &GraphSpec) -> usize {
 #[pyfunction]
 pub fn py_relaynet_six_people(date: i64) -> PyResult<(Vec<String>, Vec<f32>)> {
     compute_relaynet_full(date).map_err(|e| pyo3::exceptions::PyIOError::new_err(format!("{e:?}")))
+}
+
+/// Python 单日全市场数组入口：直接接收日期、股票列表、逐笔数组、盘口数组与申万一级行业编码（1..31，缺失为 -1），
+/// 输出与 py_relaynet_six_people(date) 逐位一致。
+#[pyfunction]
+pub fn py_relaynet_six_people_from_data(
+    date: i64,
+    codes: Vec<String>,
+    trade_arrays: Vec<numpy::PyReadonlyArray2<f64>>,
+    market_arrays: Vec<numpy::PyReadonlyArray2<f64>>,
+    industries: Vec<i64>,
+) -> PyResult<(Vec<String>, Vec<f32>)> {
+    if codes.len() != trade_arrays.len()
+        || codes.len() != market_arrays.len()
+        || codes.len() != industries.len()
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "长度不一致: codes={} trade_arrays={} market_arrays={} industries={}",
+            codes.len(),
+            trade_arrays.len(),
+            market_arrays.len(),
+            industries.len()
+        )));
+    }
+    if codes.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut views = Vec::with_capacity(codes.len());
+    for (t_arr, m_arr) in trade_arrays.iter().zip(market_arrays.iter()) {
+        let t = t_arr.as_array();
+        let m = m_arr.as_array();
+        if t.ncols() != 7 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "trade_arrays 每只股票必须是 (n, 7)：exchtime_us, price, volume, turnover, flag, bid_order, ask_order",
+            ));
+        }
+        if m.ncols() != 46 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "market_arrays 每只股票必须是 (m, 46)：exchtime_us, last_prc, volume, turnover, total_ask_vol, total_bid_vol, ask_prc1..10, ask_vol1..10, bid_prc1..10, bid_vol1..10",
+            ));
+        }
+        views.push((t, m));
+    }
+    let day_start_us = day_start_us_of(date);
+
+    crate::yupei_dist::compute::with_compute_pool(|| {
+        let preps: Vec<Option<StockPrep>> = views
+            .par_iter()
+            .map(|(t, m)| {
+                let mut recs = Vec::with_capacity(t.nrows());
+                for i in 0..t.nrows() {
+                    let flag = t[[i, 4]] as i32;
+                    if flag == 32 {
+                        continue;
+                    }
+                    if let Some(r) = build_trade_record(
+                        t[[i, 0]] as i64,
+                        t[[i, 1]] as f32,
+                        t[[i, 2]] as f32,
+                        t[[i, 3]] as f32,
+                        flag,
+                        t[[i, 5]] as i64,
+                        t[[i, 6]] as i64,
+                        true,
+                    ) {
+                        recs.push(r);
+                    }
+                }
+                let mut p = prep_stock(&recs, day_start_us);
+                if m.nrows() > 0 {
+                    let mut mrecs = Vec::with_capacity(m.nrows());
+                    for i in 0..m.nrows() {
+                        let mut ask_prcs = [0.0f32; 10];
+                        let mut ask_vols = [0.0f32; 10];
+                        let mut bid_prcs = [0.0f32; 10];
+                        let mut bid_vols = [0.0f32; 10];
+                        for j in 0..10 {
+                            ask_prcs[j] = m[[i, 6 + j]] as f32;
+                            ask_vols[j] = m[[i, 16 + j]] as f32;
+                            bid_prcs[j] = m[[i, 26 + j]] as f32;
+                            bid_vols[j] = m[[i, 36 + j]] as f32;
+                        }
+                        if let Some(r) = build_market_record(
+                            m[[i, 0]] as i64,
+                            m[[i, 1]] as f32,
+                            m[[i, 2]] as f32,
+                            m[[i, 3]] as f32,
+                            m[[i, 4]] as f32,
+                            m[[i, 5]] as f32,
+                            ask_prcs,
+                            ask_vols,
+                            bid_prcs,
+                            bid_vols,
+                            false,
+                            true,
+                        ) {
+                            mrecs.push(r);
+                        }
+                    }
+                    fill_market(&mut p, &mrecs, day_start_us);
+                }
+                Some(p)
+            })
+            .collect();
+        compute_relaynet_from_preps(codes, preps, industries)
+    })
+    .and_then(|r| r)
+    .map_err(|e| pyo3::exceptions::PyIOError::new_err(format!("{e:?}")))
 }
 
 #[pyfunction]

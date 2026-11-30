@@ -93,6 +93,11 @@ def py_dagpath(code: str, date: int) -> List[float]:
     ...
 
 
+def py_dagpath_from_data(trade_arrays: npt.NDArray[np.float64]) -> List[float]:
+    """逐笔跳跃DAG最短路因子族单股数组入口，输出与 py_dagpath 逐位一致。"""
+    ...
+
+
 def py_dagpath_names() -> List[str]:
     """dagpath 全部因子名，17384 个，与 py_dagpath 输出逐位对应。"""
     ...
@@ -886,6 +891,17 @@ def py_relaynet_six_people(date: int) -> Tuple[List[str], List[float]]:
     ...
 
 
+def py_relaynet_six_people_from_data(
+    date: int,
+    codes: List[str],
+    trade_arrays: List[npt.NDArray[np.float64]],
+    market_arrays: List[npt.NDArray[np.float64]],
+    industries: List[int],
+) -> Tuple[List[str], List[float]]:
+    """全量精确接力网络单日全市场数组入口，输出与 py_relaynet_six_people 逐位一致。"""
+    ...
+
+
 def py_relaynet_six_people_names() -> List[str]:
     """13,574 个因子名，与 py_relaynet_six_people 的输出列一一对应。"""
     ...
@@ -901,6 +917,15 @@ def py_dijkstra(date: int) -> Tuple[List[str], List[float]]:
     相邻窗口连边跑最短路，从图与路径取连续量，最后横截面 z-score。
     """
     ...
+
+def py_dijkstra_from_data(
+    codes: List[str],
+    trade_arrays: List[npt.NDArray[np.float64]],
+    market_arrays: List[npt.NDArray[np.float64]],
+) -> Tuple[List[str], List[float]]:
+    """最优路径（Dijkstra）横截面单日全市场数组入口，输出与 py_dijkstra 逐位一致。"""
+    ...
+
 
 def py_dijkstra_names() -> List[str]:
     """最优路径因子的名字（7422 个，顺序与 py_dijkstra 的输出列一一对应）。"""
@@ -1553,6 +1578,7 @@ __all__ = [
     "py_multi_factor_capm_names",
     "run_factor_pipeline_cross_section",
     "py_relaynet_six_people",
+    "py_relaynet_six_people_from_data",
     "py_relaynet_six_people_names",
     "py_cross_section_example",
     "py_cross_section_example_names",
@@ -1561,6 +1587,7 @@ __all__ = [
     "py_orderflow_ctx_v2",
     "py_orderflow_ctx_v2_names",
     "py_dijkstra",
+    "py_dijkstra_from_data",
     "py_dijkstra_names",
     "py_relaynet",
     "py_relaynet_names",
@@ -1606,6 +1633,7 @@ __all__ = [
     "read_minute_data",
     "py_extreme_point_fit_names",
     "py_dagpath",
+    "py_dagpath_from_data",
     "py_dagpath_names",
     "py_distill",
     "py_distill_names",
@@ -1632,6 +1660,7 @@ __all__ = [
     "py_extreme_point_fit",
     "py_extreme_point_fit_names",
     "py_dagpath",
+    "py_dagpath_from_data",
     "py_dagpath_names",
     "dct_1d",
     "dct_2d",
