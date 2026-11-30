@@ -5,7 +5,8 @@
 //! 最后在同一个 3 秒桶上做横截面回归，输出逐股日内均值。
 
 use crate::fast_csv_reader::{
-    read_market_fast_inner, read_trade_fast_inner, MarketRecord, TradeRecord,
+    build_market_record, build_trade_record, read_market_fast_inner, read_trade_fast_inner,
+    MarketRecord, TradeRecord,
 };
 use crate::features;
 use chrono::NaiveDate;
@@ -548,19 +549,14 @@ fn compute_one_feature(signal: &[f32], market: &[f64], n_stocks: usize) -> Vec<f
     output
 }
 
-fn compute_for_codes(
-    date: i64,
-    requested_codes: Vec<String>,
-) -> io::Result<(Vec<String>, Vec<f32>)> {
+fn compute_from_feature_rows(
+    requested_codes: &[String],
+    feature_rows: Vec<Option<Vec<f32>>>,
+) -> (Vec<String>, Vec<f32>) {
     let n_stocks = requested_codes.len();
     if n_stocks == 0 {
-        return Ok((Vec::new(), Vec::new()));
+        return (Vec::new(), Vec::new());
     }
-    // 第一阶段：股票间独立，按股票并行读取并降维到 3 秒网格。
-    let feature_rows: Vec<Option<Vec<f32>>> = requested_codes
-        .par_iter()
-        .map(|code| compute_microstructure_3s_features(code, date).ok())
-        .collect();
     let loaded: Vec<bool> = feature_rows.iter().map(Option::is_some).collect();
 
     // 第二阶段：转成 [feature][time][stock]，CAPM 热循环按 stock 连续访问。
@@ -649,7 +645,22 @@ fn compute_for_codes(
             values.extend(result);
         }
     }
-    Ok((codes, values))
+    (codes, values)
+}
+
+fn compute_for_codes(
+    date: i64,
+    requested_codes: Vec<String>,
+) -> io::Result<(Vec<String>, Vec<f32>)> {
+    if requested_codes.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    // 第一阶段：股票间独立，按股票并行读取并降维到 3 秒网格。
+    let feature_rows: Vec<Option<Vec<f32>>> = requested_codes
+        .par_iter()
+        .map(|code| compute_microstructure_3s_features(code, date).ok())
+        .collect();
+    Ok(compute_from_feature_rows(&requested_codes, feature_rows))
 }
 
 pub fn compute_microstructure_capm_full(date: i64) -> io::Result<(Vec<String>, Vec<f32>)> {
@@ -704,6 +715,114 @@ pub fn py_microstructure_capm_codes(
 #[pyfunction]
 pub fn py_microstructure_capm_names() -> Vec<String> {
     microstructure_capm_names()
+}
+
+/// Python 可调用（全市场数组版，供样例/分享用）：
+/// `py_microstructure_capm_from_data(date, codes, trade_arrays, market_arrays)`
+///
+/// - date：8 位交易日整数（如 20241231），用于锚定当日 09:30~11:30 / 13:00~14:57 3 秒网格
+/// - codes：股票代码列表
+/// - trade_arrays：每只股票一个 (n_i, 7) 的 float64 数组，列序
+///   [exchtime_us, price, volume, turnover, flag, bid_order, ask_order]
+/// - market_arrays：每只股票一个 (m_i, 46) 的 float64 数组，列序
+///   [exchtime_us, last_prc, volume, turnover, total_ask_vol, total_bid_vol,
+///    ask_prc1..ask_prc10, ask_vol1..ask_vol10, bid_prc1..bid_prc10, bid_vol1..bid_vol10]
+///
+/// 与 py_microstructure_capm(date) 输出逐位一致。
+#[pyfunction]
+pub fn py_microstructure_capm_from_data(
+    date: i64,
+    codes: Vec<String>,
+    trade_arrays: Vec<numpy::PyReadonlyArray2<f64>>,
+    market_arrays: Vec<numpy::PyReadonlyArray2<f64>>,
+) -> PyResult<(Vec<String>, Vec<f32>)> {
+    if codes.len() != trade_arrays.len() || codes.len() != market_arrays.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "长度不一致: codes={} trade_arrays={} market_arrays={}",
+            codes.len(),
+            trade_arrays.len(),
+            market_arrays.len()
+        )));
+    }
+    if codes.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let start_us = grid_start_us_for_date(date)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+
+    let mut views = Vec::with_capacity(codes.len());
+    for (t_arr, m_arr) in trade_arrays.iter().zip(market_arrays.iter()) {
+        let t = t_arr.as_array();
+        let m = m_arr.as_array();
+        if t.ncols() != 7 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "trade_arrays 每只股票必须是 (n, 7)：exchtime_us, price, volume, turnover, flag, bid_order, ask_order",
+            ));
+        }
+        if m.ncols() != 46 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "market_arrays 每只股票必须是 (m, 46)：exchtime_us, last_prc, volume, turnover, total_ask_vol, total_bid_vol, ask_prc1..10, ask_vol1..10, bid_prc1..10, bid_vol1..10",
+            ));
+        }
+        views.push((t, m));
+    }
+
+    let feature_rows: Vec<Option<Vec<f32>>> = views
+        .par_iter()
+        .map(|(t, m)| {
+            let mut trades = Vec::with_capacity(t.nrows());
+            for i in 0..t.nrows() {
+                let flag = t[[i, 4]] as i32;
+                if flag == 32 {
+                    continue;
+                }
+                if let Some(r) = build_trade_record(
+                    t[[i, 0]] as i64,
+                    t[[i, 1]] as f32,
+                    t[[i, 2]] as f32,
+                    t[[i, 3]] as f32,
+                    flag,
+                    t[[i, 5]] as i64,
+                    t[[i, 6]] as i64,
+                    false,
+                ) {
+                    trades.push(r);
+                }
+            }
+            let mut market = Vec::with_capacity(m.nrows());
+            for i in 0..m.nrows() {
+                let mut ask_prcs = [0.0f32; 10];
+                let mut ask_vols = [0.0f32; 10];
+                let mut bid_prcs = [0.0f32; 10];
+                let mut bid_vols = [0.0f32; 10];
+                for j in 0..10 {
+                    ask_prcs[j] = m[[i, 6 + j]] as f32;
+                    ask_vols[j] = m[[i, 16 + j]] as f32;
+                    bid_prcs[j] = m[[i, 26 + j]] as f32;
+                    bid_vols[j] = m[[i, 36 + j]] as f32;
+                }
+                if let Some(r) = build_market_record(
+                    m[[i, 0]] as i64,
+                    m[[i, 1]] as f32,
+                    m[[i, 2]] as f32,
+                    m[[i, 3]] as f32,
+                    m[[i, 4]] as f32,
+                    m[[i, 5]] as f32,
+                    ask_prcs,
+                    ask_vols,
+                    bid_prcs,
+                    bid_vols,
+                    false,
+                    false,
+                ) {
+                    market.push(r);
+                }
+            }
+            Some(extract_3s_features(&trades, &market, start_us))
+        })
+        .collect();
+
+    Ok(compute_from_feature_rows(&codes, feature_rows))
 }
 
 #[cfg(test)]

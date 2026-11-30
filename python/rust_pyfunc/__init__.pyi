@@ -375,6 +375,16 @@ def py_microstructure_capm_names() -> List[str]:
     ...
 
 
+def py_microstructure_capm_from_data(
+    date: int,
+    codes: List[str],
+    trade_arrays: List["numpy.ndarray"],
+    market_arrays: List["numpy.ndarray"],
+) -> Tuple[List[str], List[float]]:
+    """全市场数组版日内 3 秒微观结构 CAPM（样例/分享用）；与 py_microstructure_capm 逐位一致。"""
+    ...
+
+
 def py_switch_moment_names() -> List[str]:
     """switch_moment（hm95 切换时刻贡献）15067 个因子名，顺序 = 字段字典序 × 793 基础名序。"""
     ...
@@ -1137,6 +1147,16 @@ def py_drop_event_names() -> List[str]:
     ...
 
 
+def py_drop_event_from_data(
+    date: int,
+    codes: List[str],
+    trade_arrays: List["numpy.ndarray"],
+    market_arrays: List["numpy.ndarray"],
+) -> Tuple[List[str], List[float]]:
+    """全市场数组版可观测挂单协同骤降（样例/分享用）；与 py_drop_event 逐位一致。"""
+    ...
+
+
 def py_long_order(date: int) -> Tuple[List[str], List[float]]:
     ...
 
@@ -1526,6 +1546,7 @@ __all__ = [
     "py_microstructure_capm",
     "py_microstructure_capm_codes",
     "py_microstructure_capm_names",
+    "py_microstructure_capm_from_data",
     "py_switch_moment",
     "py_switch_moment_names",
     "py_multi_factor_capm",
@@ -1569,6 +1590,7 @@ __all__ = [
     "py_drop_event_feature_names",
     "py_drop_event",
     "py_drop_event_names",
+    "py_drop_event_from_data",
     "py_long_order",
     "py_long_order_names",
     "py_long_order_raw",

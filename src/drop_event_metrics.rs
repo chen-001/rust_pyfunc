@@ -12,7 +12,8 @@
 //! 6. 按 stock 分组输出
 
 use crate::fast_csv_reader::{
-    read_market_fast_inner, read_trade_fast_inner, MarketRecord, TradeRecord,
+    build_market_record, build_trade_record, read_market_fast_inner, read_trade_fast_inner,
+    MarketRecord, TradeRecord,
 };
 use crate::features::get_features_factors_rust_full;
 use ndarray::Array2;
@@ -186,14 +187,16 @@ fn list_codes(date: i64) -> Vec<String> {
     crate::data_paths::list_stock_codes(date, "transaction")
 }
 
-/// 读取一只股票的全部数据并预计算 per-second 聚合。
-fn prepare_stock(code: &str, date: i64) -> Option<StockData> {
-    let market = read_market_fast_inner(code, date, false, true, usize::MAX).ok()?;
-    let trade = read_trade_fast_inner(code, date, false, true, usize::MAX).ok()?;
+/// 由已构造好的逐笔 / 盘口记录预计算单只股票的 per-second 聚合。
+fn prepare_stock_from_records(
+    code: &str,
+    trade: &[TradeRecord],
+    market: &[MarketRecord],
+    day_start_sec: i64,
+) -> Option<StockData> {
     if market.is_empty() {
         return None;
     }
-    let day_start_sec = compute_day_start_sec(date);
 
     // ── 按快照预计算 ──
     let n_snap = market.len();
@@ -204,7 +207,7 @@ fn prepare_stock(code: &str, date: i64) -> Option<StockData> {
     let mut spread_bps = Vec::with_capacity(n_snap);
     let mut depth = Vec::with_capacity(n_snap);
 
-    for m in &market {
+    for m in market {
         snap_time_us.push(m.time_us);
         let bid10: f32 = m.bid_vols.iter().sum();
         let ask10: f32 = m.ask_vols.iter().sum();
@@ -239,7 +242,7 @@ fn prepare_stock(code: &str, date: i64) -> Option<StockData> {
     let mut sec_turnover = vec![0.0f32; DAY_SECS];
     let mut sec_prc = vec![f32::NAN; DAY_SECS];
 
-    for t in &trade {
+    for t in trade {
         let s = time_us_to_sec_idx(t.time_us, day_start_sec);
         sec_vol[s] += t.volume;
         sec_turnover[s] += t.turnover;
@@ -247,7 +250,7 @@ fn prepare_stock(code: &str, date: i64) -> Option<StockData> {
             sec_buy[s] += t.volume;
         }
     }
-    for m in &market {
+    for m in market {
         let s = time_us_to_sec_idx(m.time_us, day_start_sec);
         sec_prc[s] = m.last_prc;
     }
@@ -268,6 +271,14 @@ fn prepare_stock(code: &str, date: i64) -> Option<StockData> {
         sec_prc,
         day_open,
     })
+}
+
+/// 读取一只股票的全部数据并预计算 per-second 聚合。
+fn prepare_stock(code: &str, date: i64) -> Option<StockData> {
+    let market = read_market_fast_inner(code, date, false, true, usize::MAX).ok()?;
+    let trade = read_trade_fast_inner(code, date, false, true, usize::MAX).ok()?;
+    let day_start_sec = compute_day_start_sec(date);
+    prepare_stock_from_records(code, &trade, &market, day_start_sec)
 }
 
 // ============================================================================
@@ -1642,42 +1653,24 @@ pub fn drop_event_feature_names() -> Vec<String> {
 // 主函数
 // ============================================================================
 
-/// 核心计算：读取全市场数据，检测骤降事件，计算截面交互特征。
-///
-/// 返回 (codes_per_event, times_per_event, features_flat, n_features)
-/// - codes_per_event: 每个事件对应的股票代码
-/// - times_per_event: 每个事件的时间（epoch 秒）
-/// - features_flat: row-major 展平 (n_events × N_FEATURES)
-pub fn compute_drop_event_features_full(
-    date: i64,
-) -> std::io::Result<(
-    Vec<String>, // codes per event
-    Vec<f64>,    // times per event
-    Vec<f32>,    // features flat
-)> {
-    let codes = list_codes(date);
-
-    // Phase 1-3: 并行读全市场
-    let stocks: Vec<Option<StockData>> = codes
-        .par_iter()
-        .map(|code| prepare_stock(code, date))
-        .collect();
-
+fn compute_drop_event_features_from_stocks(
+    stocks: &[Option<StockData>],
+    day_start_sec: i64,
+) -> (Vec<String>, Vec<f64>, Vec<f32>) {
     let mut all_codes_out = Vec::new();
     let mut all_times_out = Vec::new();
     let mut all_feats_out = Vec::new();
 
-    let day_start_sec = compute_day_start_sec(date);
     // 对 bid 和 ask 各跑一遍
     for &side_is_bid in &[true, false] {
         let side_str = if side_is_bid { "bid" } else { "ask" };
 
         // Phase 2: 全市场 obs 统计
-        let (mkt_q10, mkt_mean, mkt_std) = compute_market_obs_stats(&stocks, side_is_bid);
+        let (mkt_q10, mkt_mean, mkt_std) = compute_market_obs_stats(stocks, side_is_bid);
 
         // Phase 4: 事件检测
         let events = detect_all_events(
-            &stocks,
+            stocks,
             side_is_bid,
             mkt_q10,
             mkt_mean,
@@ -1690,12 +1683,12 @@ pub fn compute_drop_event_features_full(
         }
 
         // Phase 5: 全局结构
-        let gs = build_global_state(&stocks, &events, day_start_sec);
+        let gs = build_global_state(stocks, &events, day_start_sec);
 
         // Phase 6: 并行逐事件计算特征
         let side_flag = side_is_bid;
         let gs_ref = &gs;
-        let stocks_ref = &stocks;
+        let stocks_ref = stocks;
         let events_ref = &events;
         let event_results: Vec<(String, f64, [f32; N_FEATURES])> = events
             .par_iter()
@@ -1717,7 +1710,32 @@ pub fn compute_drop_event_features_full(
         }
     }
 
-    Ok((all_codes_out, all_times_out, all_feats_out))
+    (all_codes_out, all_times_out, all_feats_out)
+}
+
+/// 核心计算：读取全市场数据，检测骤降事件，计算截面交互特征。
+///
+/// 返回 (codes_per_event, times_per_event, features_flat, n_features)
+/// - codes_per_event: 每个事件对应的股票代码
+/// - times_per_event: 每个事件的时间（epoch 秒）
+/// - features_flat: row-major 展平 (n_events × N_FEATURES)
+pub fn compute_drop_event_features_full(
+    date: i64,
+) -> std::io::Result<(
+    Vec<String>, // codes per event
+    Vec<f64>,    // times per event
+    Vec<f32>,    // features flat
+)> {
+    let codes = list_codes(date);
+
+    // Phase 1-3: 并行读全市场
+    let stocks: Vec<Option<StockData>> = codes
+        .par_iter()
+        .map(|code| prepare_stock(code, date))
+        .collect();
+
+    let day_start_sec = compute_day_start_sec(date);
+    Ok(compute_drop_event_features_from_stocks(&stocks, day_start_sec))
 }
 
 // ============================================================================
@@ -1765,18 +1783,13 @@ pub const FEAT_PER_GROUP: usize = 21 * N_FEATURES + N_FEATURES * (N_FEATURES - 1
 /// 总因子数 = bid + ask 两版本。
 pub const N_FACTORS: usize = 2 * FEAT_PER_GROUP; // 6060
 
-/// 核心唯一真相源（cross_section 版）：读全市场 → 检测事件 → 60 维特征
-/// → 按 stock 分组 → 对每股的事件矩阵用 get_features_factors_rust_full 降维
-/// → fan-out 成 (codes, vals)，每股 N_FACTORS 个值。
-///
-/// bid 版本 + ask 版本拼接，每股 N_FACTORS = 6060。
-pub fn compute_drop_event_full(date: i64) -> std::io::Result<(Vec<String>, Vec<f32>)> {
-    // ① 复用已有逻辑：计算全部 per-event 60 维特征
-    let (event_codes, _event_times, event_feats_flat) = compute_drop_event_features_full(date)?;
-
+fn reduce_drop_event_features(
+    event_codes: Vec<String>,
+    event_feats_flat: Vec<f32>,
+) -> (Vec<String>, Vec<f32>) {
     let n_events = event_codes.len();
     if n_events == 0 {
-        return Ok((Vec::new(), Vec::new()));
+        return (Vec::new(), Vec::new());
     }
     let event_feats: Vec<[f32; N_FEATURES]> = event_feats_flat
         .chunks_exact(N_FEATURES)
@@ -1848,7 +1861,17 @@ pub fn compute_drop_event_full(date: i64) -> std::io::Result<(Vec<String>, Vec<f
             out_vals.extend(vals);
         }
     }
-    Ok((out_codes, out_vals))
+    (out_codes, out_vals)
+}
+
+/// 核心唯一真相源（cross_section 版）：读全市场 → 检测事件 → 60 维特征
+/// → 按 stock 分组 → 对每股的事件矩阵用 get_features_factors_rust_full 降维
+/// → fan-out 成 (codes, vals)，每股 N_FACTORS 个值。
+///
+/// bid 版本 + ask 版本拼接，每股 N_FACTORS = 6060。
+pub fn compute_drop_event_full(date: i64) -> std::io::Result<(Vec<String>, Vec<f32>)> {
+    let (event_codes, _event_times, event_feats_flat) = compute_drop_event_features_full(date)?;
+    Ok(reduce_drop_event_features(event_codes, event_feats_flat))
 }
 
 /// 因子名（N_FACTORS 个：bid_/ask_ 前缀 × 降维名）。
@@ -1876,4 +1899,117 @@ pub fn py_drop_event(py: Python<'_>, date: i64) -> PyResult<(Vec<String>, Vec<f3
 #[pyfunction]
 pub fn py_drop_event_names() -> Vec<String> {
     drop_event_names()
+}
+
+/// Python 可调用（全市场数组版，供样例/分享用）：
+/// `py_drop_event_from_data(date, codes, trade_arrays, market_arrays)`
+///
+/// - date：8 位交易日整数（如 20241231），用于定位当日 09:30 秒索引起点
+/// - codes：股票代码列表
+/// - trade_arrays：每只股票一个 (n_i, 7) 的 float64 数组，列序
+///   [exchtime_us, price, volume, turnover, flag, bid_order, ask_order]
+/// - market_arrays：每只股票一个 (m_i, 46) 的 float64 数组，列序
+///   [exchtime_us, last_prc, volume, turnover, total_ask_vol, total_bid_vol,
+///    ask_prc1..ask_prc10, ask_vol1..ask_vol10, bid_prc1..bid_prc10, bid_vol1..bid_vol10]
+///
+/// 与 py_drop_event(date) 输出逐位一致。
+#[pyfunction]
+pub fn py_drop_event_from_data(
+    date: i64,
+    codes: Vec<String>,
+    trade_arrays: Vec<numpy::PyReadonlyArray2<f64>>,
+    market_arrays: Vec<numpy::PyReadonlyArray2<f64>>,
+) -> PyResult<(Vec<String>, Vec<f32>)> {
+    if codes.len() != trade_arrays.len() || codes.len() != market_arrays.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "长度不一致: codes={} trade_arrays={} market_arrays={}",
+            codes.len(),
+            trade_arrays.len(),
+            market_arrays.len()
+        )));
+    }
+    if codes.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let day_start_sec = compute_day_start_sec(date);
+
+    let mut views = Vec::with_capacity(codes.len());
+    for ((code, t_arr), m_arr) in codes
+        .iter()
+        .zip(trade_arrays.iter())
+        .zip(market_arrays.iter())
+    {
+        let t = t_arr.as_array();
+        let m = m_arr.as_array();
+        if t.ncols() != 7 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "trade_arrays 每只股票必须是 (n, 7)：exchtime_us, price, volume, turnover, flag, bid_order, ask_order",
+            ));
+        }
+        if m.ncols() != 46 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "market_arrays 每只股票必须是 (m, 46)：exchtime_us, last_prc, volume, turnover, total_ask_vol, total_bid_vol, ask_prc1..10, ask_vol1..10, bid_prc1..10, bid_vol1..10",
+            ));
+        }
+        views.push((code.as_str(), t, m));
+    }
+
+    let stocks: Vec<Option<StockData>> = views
+        .par_iter()
+        .map(|(code, t, m)| {
+            let mut trade = Vec::with_capacity(t.nrows());
+            for i in 0..t.nrows() {
+                let flag = t[[i, 4]] as i32;
+                if flag == 32 {
+                    continue;
+                }
+                if let Some(r) = build_trade_record(
+                    t[[i, 0]] as i64,
+                    t[[i, 1]] as f32,
+                    t[[i, 2]] as f32,
+                    t[[i, 3]] as f32,
+                    flag,
+                    t[[i, 5]] as i64,
+                    t[[i, 6]] as i64,
+                    true,
+                ) {
+                    trade.push(r);
+                }
+            }
+            let mut market = Vec::with_capacity(m.nrows());
+            for i in 0..m.nrows() {
+                let mut ask_prcs = [0.0f32; 10];
+                let mut ask_vols = [0.0f32; 10];
+                let mut bid_prcs = [0.0f32; 10];
+                let mut bid_vols = [0.0f32; 10];
+                for j in 0..10 {
+                    ask_prcs[j] = m[[i, 6 + j]] as f32;
+                    ask_vols[j] = m[[i, 16 + j]] as f32;
+                    bid_prcs[j] = m[[i, 26 + j]] as f32;
+                    bid_vols[j] = m[[i, 36 + j]] as f32;
+                }
+                if let Some(r) = build_market_record(
+                    m[[i, 0]] as i64,
+                    m[[i, 1]] as f32,
+                    m[[i, 2]] as f32,
+                    m[[i, 3]] as f32,
+                    m[[i, 4]] as f32,
+                    m[[i, 5]] as f32,
+                    ask_prcs,
+                    ask_vols,
+                    bid_prcs,
+                    bid_vols,
+                    false,
+                    true,
+                ) {
+                    market.push(r);
+                }
+            }
+            prepare_stock_from_records(code, &trade, &market, day_start_sec)
+        })
+        .collect();
+
+    let (event_codes, _event_times, event_feats_flat) =
+        compute_drop_event_features_from_stocks(&stocks, day_start_sec);
+    Ok(reduce_drop_event_features(event_codes, event_feats_flat))
 }
