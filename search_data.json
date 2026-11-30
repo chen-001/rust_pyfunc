@@ -1237,7 +1237,7 @@
   },
   {
     "name": "load_super_factor_cdll",
-    "description": "<p>加载并绑定 <code>rust_pyfunc</code> 内置的 14 个 <code>sf_*</code> 零拷贝 C-ABI 核函数。</p>",
+    "description": "<p>加载并绑定 <code>rust_pyfunc</code> 内置的 19 个 <code>sf_*</code> / <code>sf_v2_*</code> 零拷贝 C-ABI 核函数。</p>",
     "params": []
   },
   {
@@ -1762,6 +1762,11 @@
     "params": []
   },
   {
+    "name": "py_drop_event_from_data",
+    "description": "<p>Python 可调用（全市场数组版，供样例/分享用）：\n<code>py_drop_event_from_data(date, codes, trade_arrays, market_arrays)</code></p>\n<ul>\n<li>date：8 位交易日整数（如 20241231），用于定位当日 09:30 秒索引起点</li>\n<li>codes：股票代码列表</li>\n<li>trade_arrays：每只股票一个 (n_i, 7) 的 float64 数组，列序\n  [exchtime_us, price, volume, turnover, flag, bid_order, ask_order]</li>\n<li>market_arrays：每只股票一个 (m_i, 46) 的 float64 数组，列序\n  [exchtime_us, last_prc, volume, turnover, total_ask_vol, total_bid_vol,\n   ask_prc1..ask_prc10, ask_vol1..ask_vol10, bid_prc1..bid_prc10, bid_vol1..bid_vol10]</li>\n</ul>\n<p>与 py_drop_event(date) 输出逐位一致。</p>",
+    "params": []
+  },
+  {
     "name": "py_drop_event_names",
     "description": "<p>Python 拿因子名。</p>",
     "params": []
@@ -1818,6 +1823,86 @@
   },
   {
     "name": "py_genedp_buysell_fold_slim_names",
+    "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
+    "name": "py_genedp_d06_lead_lag",
+    "description": "<p>单日全市场调试入口（50 线程）：返回 <code>(codes, vals)</code>，每股 <code>N_FACTORS</code> (36,984) 列。</p>",
+    "params": []
+  },
+  {
+    "name": "py_genedp_d06_lead_lag_names",
+    "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
+    "name": "py_genedp_d07_msa",
+    "description": "<p>单日全市场调试入口（50 线程）：返回 <code>(codes, vals)</code>，每股 <code>N_FACTORS</code> (31,248) 列。</p>",
+    "params": []
+  },
+  {
+    "name": "py_genedp_d07_msa_names",
+    "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
+    "name": "py_genedp_d08_phylo_tree",
+    "description": "<p>单日全市场调试入口（50 线程）：返回 <code>(codes, vals)</code>，每股 <code>N_FACTORS</code> (27,884) 列。</p>",
+    "params": []
+  },
+  {
+    "name": "py_genedp_d08_phylo_tree_names",
+    "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
+    "name": "py_genedp_d09_hgt",
+    "description": "<p>单日全市场调试入口（50 线程）：返回 <code>(codes, vals)</code>，每股 <code>N_FACTORS</code> (22,608) 列。</p>",
+    "params": []
+  },
+  {
+    "name": "py_genedp_d09_hgt_names",
+    "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
+    "name": "py_genedp_d10_vol_print",
+    "description": "<p>单日全市场调试入口（50 线程）：返回 <code>(codes, vals)</code>，每股 <code>N_FACTORS</code> (19,368) 列。</p>",
+    "params": []
+  },
+  {
+    "name": "py_genedp_d10_vol_print_names",
+    "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
+    "name": "py_genedp_d13_assembly",
+    "description": "<p>单日全市场调试入口（50 线程）：返回 <code>(codes, vals)</code>，每股 <code>N_FACTORS</code> (32,712) 列。</p>",
+    "params": []
+  },
+  {
+    "name": "py_genedp_d13_assembly_names",
+    "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
+    "name": "py_genedp_d14_ts_tv",
+    "description": "<p>单日全市场调试入口（50 线程）：返回 <code>(codes, vals)</code>，每股 <code>N_FACTORS = 22,464</code> 列</p>",
+    "params": []
+  },
+  {
+    "name": "py_genedp_d14_ts_tv_names",
+    "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
+    "name": "py_genedp_d15_score_mat",
+    "description": "<p>单日全市场调试入口（50 线程）：返回 <code>(股票代码, 行优先展平因子值)</code>，每股 <code>N_FACTORS</code> (18,960) 列。</p>",
+    "params": []
+  },
+  {
+    "name": "py_genedp_d15_score_mat_names",
     "description": "<p>无文档</p>",
     "params": []
   },
@@ -1907,6 +1992,66 @@
     "params": []
   },
   {
+    "name": "py_huff1_dict",
+    "description": "<p>单日全市场调试入口（50 线程）：返回 <code>(股票代码, 行优先展平因子值)</code>，每股 <code>N_FACTORS</code> 列</p>",
+    "params": []
+  },
+  {
+    "name": "py_huff1_dict_names",
+    "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
+    "name": "py_huff2_book",
+    "description": "<p>单日全市场调试入口（50 线程）：返回 <code>(codes, vals)</code>，每股 <code>N_FACTORS</code> 列。</p>",
+    "params": []
+  },
+  {
+    "name": "py_huff2_book_names",
+    "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
+    "name": "py_huff3_dual",
+    "description": "<p>单日全市场调试入口（50 线程）：返回 <code>(股票代码, 行优先展平因子值)</code>，每股 <code>N_FACTORS</code>（39,240）列。</p>",
+    "params": []
+  },
+  {
+    "name": "py_huff3_dual_names",
+    "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
+    "name": "py_huff4_merge",
+    "description": "<p>单日全市场调试入口（50 线程）：返回 <code>(股票代码, 展平因子值)</code>，每股 <code>N_FACTORS</code>（37,044）列。</p>",
+    "params": []
+  },
+  {
+    "name": "py_huff4_merge_names",
+    "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
+    "name": "py_huff5_bit",
+    "description": "<p>单日全市场调试入口（50 线程）：返回 <code>(股票代码, 展平因子值)</code>，每股 <code>N_FACTORS</code> (33,312) 列</p>",
+    "params": []
+  },
+  {
+    "name": "py_huff5_bit_names",
+    "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
+    "name": "py_huff6_forest",
+    "description": "<p>单日全市场调试入口（50 线程）：返回 <code>(codes, vals)</code>，每股 <code>N_FACTORS</code> 列。</p>",
+    "params": []
+  },
+  {
+    "name": "py_huff6_forest_names",
+    "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
     "name": "py_individual_order_ratio",
     "description": "<p>无文档</p>",
     "params": []
@@ -1969,6 +2114,11 @@
   {
     "name": "py_microstructure_capm_codes",
     "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
+    "name": "py_microstructure_capm_from_data",
+    "description": "<p>Python 可调用（全市场数组版，供样例/分享用）：\n<code>py_microstructure_capm_from_data(date, codes, trade_arrays, market_arrays)</code></p>\n<ul>\n<li>date：8 位交易日整数（如 20241231），用于锚定当日 09:30~11:30 / 13:00~14:57 3 秒网格</li>\n<li>codes：股票代码列表</li>\n<li>trade_arrays：每只股票一个 (n_i, 7) 的 float64 数组，列序\n  [exchtime_us, price, volume, turnover, flag, bid_order, ask_order]</li>\n<li>market_arrays：每只股票一个 (m_i, 46) 的 float64 数组，列序\n  [exchtime_us, last_prc, volume, turnover, total_ask_vol, total_bid_vol,\n   ask_prc1..ask_prc10, ask_vol1..ask_vol10, bid_prc1..bid_prc10, bid_vol1..bid_vol10]</li>\n</ul>\n<p>与 py_microstructure_capm(date) 输出逐位一致。</p>",
     "params": []
   },
   {

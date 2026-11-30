@@ -2103,7 +2103,7 @@ relative import to an absolute import.</p></div>
             
             <div class="function-item">
                 <h3 class="function-name"><a href="load_super_factor_cdll.html">load_super_factor_cdll</a></h3>
-                <div><p>加载并绑定 <code>rust_pyfunc</code> 内置的 14 个 <code>sf_*</code> 零拷贝 C-ABI 核函数。</p></div>
+                <div><p>加载并绑定 <code>rust_pyfunc</code> 内置的 19 个 <code>sf_*</code> / <code>sf_v2_*</code> 零拷贝 C-ABI 核函数。</p></div>
                 <a href="load_super_factor_cdll.html">查看详情</a>
             </div>
             
@@ -2825,6 +2825,23 @@ seg_flat 为 row-major 展平的 (seg_rows × NCOLS)，Python 端 reshape 即可
             </div>
             
             <div class="function-item">
+                <h3 class="function-name"><a href="py_drop_event_from_data.html">py_drop_event_from_data</a></h3>
+                <div><p>Python 可调用（全市场数组版，供样例/分享用）：
+<code>py_drop_event_from_data(date, codes, trade_arrays, market_arrays)</code></p>
+<ul>
+<li>date：8 位交易日整数（如 20241231），用于定位当日 09:30 秒索引起点</li>
+<li>codes：股票代码列表</li>
+<li>trade_arrays：每只股票一个 (n_i, 7) 的 float64 数组，列序
+  [exchtime_us, price, volume, turnover, flag, bid_order, ask_order]</li>
+<li>market_arrays：每只股票一个 (m_i, 46) 的 float64 数组，列序
+  [exchtime_us, last_prc, volume, turnover, total_ask_vol, total_bid_vol,
+   ask_prc1..ask_prc10, ask_vol1..ask_vol10, bid_prc1..bid_prc10, bid_vol1..bid_vol10]</li>
+</ul>
+<p>与 py_drop_event(date) 输出逐位一致。</p></div>
+                <a href="py_drop_event_from_data.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
                 <h3 class="function-name"><a href="py_drop_event_names.html">py_drop_event_names</a></h3>
                 <div><p>Python 拿因子名。</p></div>
                 <a href="py_drop_event_names.html">查看详情</a>
@@ -2906,6 +2923,102 @@ seg_flat 为 row-major 展平的 (seg_rows × NCOLS)，Python 端 reshape 即可
                 <h3 class="function-name"><a href="py_genedp_buysell_fold_slim_names.html">py_genedp_buysell_fold_slim_names</a></h3>
                 <div><p>无文档</p></div>
                 <a href="py_genedp_buysell_fold_slim_names.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_genedp_d06_lead_lag.html">py_genedp_d06_lead_lag</a></h3>
+                <div><p>单日全市场调试入口（50 线程）：返回 <code>(codes, vals)</code>，每股 <code>N_FACTORS</code> (36,984) 列。</p></div>
+                <a href="py_genedp_d06_lead_lag.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_genedp_d06_lead_lag_names.html">py_genedp_d06_lead_lag_names</a></h3>
+                <div><p>无文档</p></div>
+                <a href="py_genedp_d06_lead_lag_names.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_genedp_d07_msa.html">py_genedp_d07_msa</a></h3>
+                <div><p>单日全市场调试入口（50 线程）：返回 <code>(codes, vals)</code>，每股 <code>N_FACTORS</code> (31,248) 列。</p></div>
+                <a href="py_genedp_d07_msa.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_genedp_d07_msa_names.html">py_genedp_d07_msa_names</a></h3>
+                <div><p>无文档</p></div>
+                <a href="py_genedp_d07_msa_names.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_genedp_d08_phylo_tree.html">py_genedp_d08_phylo_tree</a></h3>
+                <div><p>单日全市场调试入口（50 线程）：返回 <code>(codes, vals)</code>，每股 <code>N_FACTORS</code> (27,884) 列。</p></div>
+                <a href="py_genedp_d08_phylo_tree.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_genedp_d08_phylo_tree_names.html">py_genedp_d08_phylo_tree_names</a></h3>
+                <div><p>无文档</p></div>
+                <a href="py_genedp_d08_phylo_tree_names.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_genedp_d09_hgt.html">py_genedp_d09_hgt</a></h3>
+                <div><p>单日全市场调试入口（50 线程）：返回 <code>(codes, vals)</code>，每股 <code>N_FACTORS</code> (22,608) 列。</p></div>
+                <a href="py_genedp_d09_hgt.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_genedp_d09_hgt_names.html">py_genedp_d09_hgt_names</a></h3>
+                <div><p>无文档</p></div>
+                <a href="py_genedp_d09_hgt_names.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_genedp_d10_vol_print.html">py_genedp_d10_vol_print</a></h3>
+                <div><p>单日全市场调试入口（50 线程）：返回 <code>(codes, vals)</code>，每股 <code>N_FACTORS</code> (19,368) 列。</p></div>
+                <a href="py_genedp_d10_vol_print.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_genedp_d10_vol_print_names.html">py_genedp_d10_vol_print_names</a></h3>
+                <div><p>无文档</p></div>
+                <a href="py_genedp_d10_vol_print_names.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_genedp_d13_assembly.html">py_genedp_d13_assembly</a></h3>
+                <div><p>单日全市场调试入口（50 线程）：返回 <code>(codes, vals)</code>，每股 <code>N_FACTORS</code> (32,712) 列。</p></div>
+                <a href="py_genedp_d13_assembly.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_genedp_d13_assembly_names.html">py_genedp_d13_assembly_names</a></h3>
+                <div><p>无文档</p></div>
+                <a href="py_genedp_d13_assembly_names.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_genedp_d14_ts_tv.html">py_genedp_d14_ts_tv</a></h3>
+                <div><p>单日全市场调试入口（50 线程）：返回 <code>(codes, vals)</code>，每股 <code>N_FACTORS = 22,464</code> 列</p></div>
+                <a href="py_genedp_d14_ts_tv.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_genedp_d14_ts_tv_names.html">py_genedp_d14_ts_tv_names</a></h3>
+                <div><p>无文档</p></div>
+                <a href="py_genedp_d14_ts_tv_names.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_genedp_d15_score_mat.html">py_genedp_d15_score_mat</a></h3>
+                <div><p>单日全市场调试入口（50 线程）：返回 <code>(股票代码, 行优先展平因子值)</code>，每股 <code>N_FACTORS</code> (18,960) 列。</p></div>
+                <a href="py_genedp_d15_score_mat.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_genedp_d15_score_mat_names.html">py_genedp_d15_score_mat_names</a></h3>
+                <div><p>无文档</p></div>
+                <a href="py_genedp_d15_score_mat_names.html">查看详情</a>
             </div>
             
             <div class="function-item">
@@ -3019,6 +3132,78 @@ trade flag=32 过滤、market 涨跌停（ask_prc1/bid_prc1 为 0）过滤、
             </div>
             
             <div class="function-item">
+                <h3 class="function-name"><a href="py_huff1_dict.html">py_huff1_dict</a></h3>
+                <div><p>单日全市场调试入口（50 线程）：返回 <code>(股票代码, 行优先展平因子值)</code>，每股 <code>N_FACTORS</code> 列</p></div>
+                <a href="py_huff1_dict.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_huff1_dict_names.html">py_huff1_dict_names</a></h3>
+                <div><p>无文档</p></div>
+                <a href="py_huff1_dict_names.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_huff2_book.html">py_huff2_book</a></h3>
+                <div><p>单日全市场调试入口（50 线程）：返回 <code>(codes, vals)</code>，每股 <code>N_FACTORS</code> 列。</p></div>
+                <a href="py_huff2_book.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_huff2_book_names.html">py_huff2_book_names</a></h3>
+                <div><p>无文档</p></div>
+                <a href="py_huff2_book_names.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_huff3_dual.html">py_huff3_dual</a></h3>
+                <div><p>单日全市场调试入口（50 线程）：返回 <code>(股票代码, 行优先展平因子值)</code>，每股 <code>N_FACTORS</code>（39,240）列。</p></div>
+                <a href="py_huff3_dual.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_huff3_dual_names.html">py_huff3_dual_names</a></h3>
+                <div><p>无文档</p></div>
+                <a href="py_huff3_dual_names.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_huff4_merge.html">py_huff4_merge</a></h3>
+                <div><p>单日全市场调试入口（50 线程）：返回 <code>(股票代码, 展平因子值)</code>，每股 <code>N_FACTORS</code>（37,044）列。</p></div>
+                <a href="py_huff4_merge.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_huff4_merge_names.html">py_huff4_merge_names</a></h3>
+                <div><p>无文档</p></div>
+                <a href="py_huff4_merge_names.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_huff5_bit.html">py_huff5_bit</a></h3>
+                <div><p>单日全市场调试入口（50 线程）：返回 <code>(股票代码, 展平因子值)</code>，每股 <code>N_FACTORS</code> (33,312) 列</p></div>
+                <a href="py_huff5_bit.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_huff5_bit_names.html">py_huff5_bit_names</a></h3>
+                <div><p>无文档</p></div>
+                <a href="py_huff5_bit_names.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_huff6_forest.html">py_huff6_forest</a></h3>
+                <div><p>单日全市场调试入口（50 线程）：返回 <code>(codes, vals)</code>，每股 <code>N_FACTORS</code> 列。</p></div>
+                <a href="py_huff6_forest.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_huff6_forest_names.html">py_huff6_forest_names</a></h3>
+                <div><p>无文档</p></div>
+                <a href="py_huff6_forest_names.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
                 <h3 class="function-name"><a href="py_individual_order_ratio.html">py_individual_order_ratio</a></h3>
                 <div><p>无文档</p></div>
                 <a href="py_individual_order_ratio.html">查看详情</a>
@@ -3094,6 +3279,23 @@ trade flag=32 过滤、market 涨跌停（ask_prc1/bid_prc1 为 0）过滤、
                 <h3 class="function-name"><a href="py_microstructure_capm_codes.html">py_microstructure_capm_codes</a></h3>
                 <div><p>无文档</p></div>
                 <a href="py_microstructure_capm_codes.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_microstructure_capm_from_data.html">py_microstructure_capm_from_data</a></h3>
+                <div><p>Python 可调用（全市场数组版，供样例/分享用）：
+<code>py_microstructure_capm_from_data(date, codes, trade_arrays, market_arrays)</code></p>
+<ul>
+<li>date：8 位交易日整数（如 20241231），用于锚定当日 09:30~11:30 / 13:00~14:57 3 秒网格</li>
+<li>codes：股票代码列表</li>
+<li>trade_arrays：每只股票一个 (n_i, 7) 的 float64 数组，列序
+  [exchtime_us, price, volume, turnover, flag, bid_order, ask_order]</li>
+<li>market_arrays：每只股票一个 (m_i, 46) 的 float64 数组，列序
+  [exchtime_us, last_prc, volume, turnover, total_ask_vol, total_bid_vol,
+   ask_prc1..ask_prc10, ask_vol1..ask_vol10, bid_prc1..bid_prc10, bid_vol1..bid_vol10]</li>
+</ul>
+<p>与 py_microstructure_capm(date) 输出逐位一致。</p></div>
+                <a href="py_microstructure_capm_from_data.html">查看详情</a>
             </div>
             
             <div class="function-item">
