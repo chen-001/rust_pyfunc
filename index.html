@@ -251,6 +251,12 @@ flag: 主动买卖标识(66=主买, 83=主卖)</p>
             </div>
             
             <div class="function-item">
+                <h3 class="function-name"><a href="compute_super_v2_face.html">compute_super_v2_face</a></h3>
+                <div><p>按极简 V2 93 面口径计算单个衍生面（Block 0 原值/折叠 50 面 + Block 1 DynTs 28 面 + IndSW1 15 面）。</p></div>
+                <a href="compute_super_v2_face.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
                 <h3 class="function-name"><a href="compute_theme_feature_expansion_from_date.html">compute_theme_feature_expansion_from_date</a></h3>
                 <div><p>无文档</p></div>
                 <a href="compute_theme_feature_expansion_from_date.html">查看详情</a>
@@ -622,6 +628,22 @@ market microstructure features, and provides quantitative trading and strategy s
                 <h3 class="function-name"><a href="build_backup_column_block_cache_single_thread.html">build_backup_column_block_cache_single_thread</a></h3>
                 <div><p>无文档</p></div>
                 <a href="build_backup_column_block_cache_single_thread.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="build_combo_factor.html">build_combo_factor</a></h3>
+                <div><p>将多个极简 V2 因子团（如 45 个团）等权合成为合一大因子（至少半数有效时取等权均值）。</p></div>
+                <a href="build_combo_factor.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="build_squad_factor.html">build_squad_factor</a></h3>
+                <div><p>按黑旋风极简 V2 口径合成单个因子团。</p>
+<ul>
+<li>base_inputs 支持传入 {base_name: DataFrame} 字典，或 base 因子名称列表（从 base_dir 读取同名 .parquet）</li>
+<li>完整复现：截面排序/折叠 -&gt; 93 面算子 -&gt; 均匀秩标准化与方向 -&gt; AsymBot16(p=1.6) 空头放大 -&gt; 1.0/0.5 加权 -&gt; Turn3B50 换手三档融合</li>
+</ul></div>
+                <a href="build_squad_factor.html">查看详情</a>
             </div>
             
             <div class="function-item">
@@ -2447,6 +2469,12 @@ style sha256 + restrict sha256 + ret_sum_gap1/5 sha256），所以同一轴、�
             </div>
             
             <div class="function-item">
+                <h3 class="function-name"><a href="parse_squad_formula.html">parse_squad_formula</a></h3>
+                <div><p>解析极简 V2 因子团公式，返回 [(base_name, op_name, sign, weight), ...]。</p></div>
+                <a href="parse_squad_formula.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
                 <h3 class="function-name"><a href="personalized_meeting_feature_names.html">personalized_meeting_feature_names</a></h3>
                 <div><p>无文档</p></div>
                 <a href="personalized_meeting_feature_names.html">查看详情</a>
@@ -2474,6 +2502,12 @@ style sha256 + restrict sha256 + ret_sum_gap1/5 sha256），所以同一轴、�
                 <h3 class="function-name"><a href="prepare_minute_data_for_theme_feature_expansion.html">prepare_minute_data_for_theme_feature_expansion</a></h3>
                 <div><p>无文档</p></div>
                 <a href="prepare_minute_data_for_theme_feature_expansion.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="prepare_super_v2_aux.html">prepare_super_v2_aux</a></h3>
+                <div><p>一次性预计算极简 V2 共享日频辅助状态（动态换手窗、申万一级行业编码、Turn3B50 换手三桶）。</p></div>
+                <a href="prepare_super_v2_aux.html">查看详情</a>
             </div>
             
             <div class="function-item">
@@ -2771,6 +2805,12 @@ seg_flat 为 row-major 展平的 (seg_rows × NCOLS)，Python 端 reshape 即可
             </div>
             
             <div class="function-item">
+                <h3 class="function-name"><a href="py_dagpath_from_data.html">py_dagpath_from_data</a></h3>
+                <div><p>Python 单股单日数组入口：接收 (n, 7) float64 逐笔数组，输出与 py_dagpath(code, date) 逐位一致。</p></div>
+                <a href="py_dagpath_from_data.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
                 <h3 class="function-name"><a href="py_dagpath_names.html">py_dagpath_names</a></h3>
                 <div><p>无文档</p></div>
                 <a href="py_dagpath_names.html">查看详情</a>
@@ -2780,6 +2820,12 @@ seg_flat 为 row-major 展平的 (seg_rows × NCOLS)，Python 端 reshape 即可
                 <h3 class="function-name"><a href="py_dijkstra.html">py_dijkstra</a></h3>
                 <div><p>Python 单日：返回 (codes, vals)，每股 N_FACTORS 个值。</p></div>
                 <a href="py_dijkstra.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_dijkstra_from_data.html">py_dijkstra_from_data</a></h3>
+                <div><p>Python 单日全市场数组入口：直接接收逐笔与盘口数组列表，输出与 py_dijkstra(date) 逐位一致。</p></div>
+                <a href="py_dijkstra_from_data.html">查看详情</a>
             </div>
             
             <div class="function-item">
@@ -3490,6 +3536,13 @@ time_us 由 time_sec（epoch 秒）× 1e6 构造（v2 演示场景秒级精度�
                 <h3 class="function-name"><a href="py_relaynet_six_people.html">py_relaynet_six_people</a></h3>
                 <div><p>无文档</p></div>
                 <a href="py_relaynet_six_people.html">查看详情</a>
+            </div>
+            
+            <div class="function-item">
+                <h3 class="function-name"><a href="py_relaynet_six_people_from_data.html">py_relaynet_six_people_from_data</a></h3>
+                <div><p>Python 单日全市场数组入口：直接接收日期、股票列表、逐笔数组、盘口数组与申万一级行业编码（1..31，缺失为 -1），
+输出与 py_relaynet_six_people(date) 逐位一致。</p></div>
+                <a href="py_relaynet_six_people_from_data.html">查看详情</a>
             </div>
             
             <div class="function-item">

@@ -160,6 +160,16 @@
     "params": []
   },
   {
+    "name": "build_combo_factor",
+    "description": "<p>将多个极简 V2 因子团（如 45 个团）等权合成为合一大因子（至少半数有效时取等权均值）。</p>",
+    "params": []
+  },
+  {
+    "name": "build_squad_factor",
+    "description": "<p>按黑旋风极简 V2 口径合成单个因子团。</p>\n<ul>\n<li>base_inputs 支持传入 {base_name: DataFrame} 字典，或 base 因子名称列表（从 base_dir 读取同名 .parquet）</li>\n<li>完整复现：截面排序/折叠 -&gt; 93 面算子 -&gt; 均匀秩标准化与方向 -&gt; AsymBot16(p=1.6) 空头放大 -&gt; 1.0/0.5 加权 -&gt; Turn3B50 换手三档融合</li>\n</ul>",
+    "params": []
+  },
+  {
     "name": "calculate_base_entropy",
     "description": "<p>计算基准熵 - 基于到当前时间点为止的订单分布计算香农熵</p>\n<p>参数:\n* exchtime: 交易时间数组（纳秒时间戳）\n* order: 订单号数组\n* volume: 成交量数组\n* index: 计算熵值的当前索引位置</p>\n<p>返回:\n* 基准熵值</p>",
     "params": []
@@ -600,6 +610,11 @@
   {
     "name": "compute_price_cycle_features_b_segments_enhanced",
     "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
+    "name": "compute_super_v2_face",
+    "description": "<p>按极简 V2 93 面口径计算单个衍生面（Block 0 原值/折叠 50 面 + Block 1 DynTs 28 面 + IndSW1 15 面）。</p>",
     "params": []
   },
   {
@@ -1472,6 +1487,11 @@
     "params": []
   },
   {
+    "name": "parse_squad_formula",
+    "description": "<p>解析极简 V2 因子团公式，返回 [(base_name, op_name, sign, weight), ...]。</p>",
+    "params": []
+  },
+  {
     "name": "personalized_meeting_feature_names",
     "description": "<p>无文档</p>",
     "params": []
@@ -1494,6 +1514,11 @@
   {
     "name": "prepare_minute_data_for_theme_feature_expansion",
     "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
+    "name": "prepare_super_v2_aux",
+    "description": "<p>一次性预计算极简 V2 共享日频辅助状态（动态换手窗、申万一级行业编码、Turn3B50 换手三桶）。</p>",
     "params": []
   },
   {
@@ -1717,6 +1742,11 @@
     "params": []
   },
   {
+    "name": "py_dagpath_from_data",
+    "description": "<p>Python 单股单日数组入口：接收 (n, 7) float64 逐笔数组，输出与 py_dagpath(code, date) 逐位一致。</p>",
+    "params": []
+  },
+  {
     "name": "py_dagpath_names",
     "description": "<p>无文档</p>",
     "params": []
@@ -1724,6 +1754,11 @@
   {
     "name": "py_dijkstra",
     "description": "<p>Python 单日：返回 (codes, vals)，每股 N_FACTORS 个值。</p>",
+    "params": []
+  },
+  {
+    "name": "py_dijkstra_from_data",
+    "description": "<p>Python 单日全市场数组入口：直接接收逐笔与盘口数组列表，输出与 py_dijkstra(date) 逐位一致。</p>",
     "params": []
   },
   {
@@ -2269,6 +2304,11 @@
   {
     "name": "py_relaynet_six_people",
     "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
+    "name": "py_relaynet_six_people_from_data",
+    "description": "<p>Python 单日全市场数组入口：直接接收日期、股票列表、逐笔数组、盘口数组与申万一级行业编码（1..31，缺失为 -1），\n输出与 py_relaynet_six_people(date) 逐位一致。</p>",
     "params": []
   },
   {
