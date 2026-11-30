@@ -77,6 +77,12 @@ _LAZY_EXPORTS = {
     "super_factor_v2": (".super_factor_v2", None),
     "super_factor_a3": (".super_factor_a3", None),
     "super_factor_hbs": (".super_factor_hbs", None),
+    "parse_squad_formula": (".super_v2_synth", "parse_squad_formula"),
+    "prepare_super_v2_aux": (".super_v2_synth", "prepare_super_v2_aux"),
+    "compute_super_v2_face": (".super_v2_synth", "compute_super_v2_face"),
+    "build_squad_factor": (".super_v2_synth", "build_squad_factor"),
+    "build_combo_factor": (".super_v2_synth", "build_combo_factor"),
+    "super_v2_synth": (".super_v2_synth", None),
 }
 
 _LAZY_MODULE_EXPORTS = {

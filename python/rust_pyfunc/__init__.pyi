@@ -1678,6 +1678,11 @@ __all__ = [
     "py_anneal_order_profile_v2",
     "py_anneal_order_profile_v2_names",
     "py_anneal_order_profile_v2_from_data",
+    "parse_squad_formula",
+    "prepare_super_v2_aux",
+    "compute_super_v2_face",
+    "build_squad_factor",
+    "build_combo_factor",
     "py_anneal_order_profile_v3",
     "py_anneal_order_profile_v3_names",
     "py_anneal_order_profile_v3_from_data",
@@ -2110,4 +2115,41 @@ def py_genedp_d06_lead_lag(date: int) -> Tuple[List[str], List[float]]:
 
 def py_genedp_d06_lead_lag_names() -> List[str]:
     """py_genedp_d06_lead_lag 的列名（36,984 列）。"""
+    ...
+
+def parse_squad_formula(formula: str, base_names: Optional[Sequence[str]] = None) -> List[Tuple[str, str, int, float]]:
+    """解析黑旋风极简 V2 因子团公式，返回 [(base_name, op_name, sign, weight), ...]。"""
+    ...
+
+def prepare_super_v2_aux(
+    freeturnover: pd.DataFrame,
+    industry: pd.DataFrame,
+    tradable: pd.DataFrame,
+) -> Dict[str, Any]:
+    """预计算黑旋风极简 V2 共享日频辅助状态（动态换手窗、申万一级行业编码、Turn3B50 换手三桶）。"""
+    ...
+
+def compute_super_v2_face(
+    raw_f32: npt.NDArray[np.float32],
+    op_name: str,
+    win_turn: npt.NDArray[np.uint8],
+    ind_0_30: npt.NDArray[np.int8],
+) -> npt.NDArray[np.float32]:
+    """按黑旋风极简 V2 93 面口径计算单个衍生面。"""
+    ...
+
+def build_squad_factor(
+    formula: str,
+    base_inputs: Any,
+    freeturnover: Optional[pd.DataFrame] = None,
+    industry: Optional[pd.DataFrame] = None,
+    tradable: Optional[pd.DataFrame] = None,
+    base_dir: str = ".",
+    aux: Optional[Dict[str, Any]] = None,
+) -> pd.DataFrame:
+    """按黑旋风极简 V2 口径合成单个因子团（支持传 {base_name: DataFrame} 或 base 因子名列表）。"""
+    ...
+
+def build_combo_factor(squad_tables: Any) -> pd.DataFrame:
+    """将多个黑旋风极简 V2 因子团等权合成为合一大因子。"""
     ...
