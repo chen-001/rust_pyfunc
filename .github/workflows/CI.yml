@@ -102,6 +102,7 @@ jobs:
   windows:
     runs-on: ${{ matrix.platform.runner }}
     strategy:
+      fail-fast: false
       matrix:
         # python-version: ['3.8', '3.9', '3.10', '3.11']   
         platform:
@@ -136,13 +137,14 @@ jobs:
   macos:
     runs-on: ${{ matrix.platform.runner }}
     strategy:
+      fail-fast: false
       matrix:
         # python-version: ['3.8', '3.9', '3.10', '3.11']  
         platform:
           - runner: macos-15
             target: x86_64
             rustflags: -C target-cpu=x86-64-v3
-          - runner: macos-14
+          - runner: macos-15
             target: aarch64
             rustflags: -C target-cpu=generic
     steps:
@@ -196,7 +198,7 @@ jobs:
   #         command: upload
   #         args: --non-interactive --skip-existing wheels-*/*
   import-test:
-    name: Import Test (Python 3.9)
+    name: Import Test (Python 3.11)
     runs-on: ubuntu-latest
     needs: [linux]
     steps:
@@ -206,7 +208,7 @@ jobs:
           path: dist
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.9'
+          python-version: '3.11'
       - name: Install dependencies
         run: pip install pandas numpy
       - name: Install rust_pyfunc

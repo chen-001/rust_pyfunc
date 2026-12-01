@@ -70,7 +70,7 @@ fn read_file_bytes_with<T>(
 ///
 /// 注意：必须在 mmap 解除映射之后再调——映射还在时页丢不掉。
 /// 丢缓存只是省内存的提示，失败不影响读取结果，所以这里不返回错误。
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn advise_sequential_file(file: &File) {
     use std::os::unix::io::AsRawFd;
     unsafe {
@@ -78,10 +78,10 @@ fn advise_sequential_file(file: &File) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 fn advise_sequential_file(_file: &File) {}
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[inline]
 fn posix_fadvise_dontneed_now(file: &File) {
     use std::os::unix::io::AsRawFd;
@@ -95,7 +95,7 @@ fn posix_fadvise_dontneed_now(file: &File) {
 /// - 50 个计算线程热路径只需 ~50ns 入队，彻底消除 400 并发下同时调 `POSIX_FADV_DONTNEED`
 ///   撞上 Linux 内核 512 核 `__lru_add_drain_all` 全局互斥锁队列拥堵（实测提速 3.5× 且页缓存净增 ~0）；
 /// - 若队列短暂满载则退回原地同步 `POSIX_FADV_DONTNEED`，确保永不泄漏 FD 且页缓存严格受控。
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn drop_page_cache_file(file: File) {
     use std::sync::OnceLock;
     const DROP_WORKERS: usize = 4;
@@ -140,7 +140,7 @@ fn drop_page_cache_file(file: File) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 fn drop_page_cache_file(_file: File) {}
 
 #[inline(always)]
