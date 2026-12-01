@@ -298,6 +298,42 @@ fn main() {
                             rust_pyfunc::huff6_forest::N_FACTORS,
                             "huff6_forest",
                         )
+                    } else if pipeline_name == "music1_micro" {
+                        flat_from_res(
+                            rust_pyfunc::music1_micro::compute_music1_micro_full(date),
+                            rust_pyfunc::music1_micro::N_FACTORS,
+                            "music1_micro",
+                        )
+                    } else if pipeline_name == "music2_macro" {
+                        flat_from_res(
+                            rust_pyfunc::music2_macro::compute_music2_macro_full(date),
+                            rust_pyfunc::music2_macro::N_FACTORS,
+                            "music2_macro",
+                        )
+                    } else if pipeline_name == "music3_polyphony" {
+                        flat_from_res(
+                            rust_pyfunc::music3_polyphony::compute_music3_polyphony_full(date),
+                            rust_pyfunc::music3_polyphony::N_FACTORS,
+                            "music3_polyphony",
+                        )
+                    } else if pipeline_name == "music4_orderbook" {
+                        flat_from_res(
+                            rust_pyfunc::music4_orderbook::compute_music4_orderbook_full(date),
+                            rust_pyfunc::music4_orderbook::N_FACTORS,
+                            "music4_orderbook",
+                        )
+                    } else if pipeline_name == "music5_ensemble" {
+                        flat_from_res(
+                            rust_pyfunc::music5_ensemble::compute_music5_ensemble_full(date),
+                            rust_pyfunc::music5_ensemble::N_FACTORS,
+                            "music5_ensemble",
+                        )
+                    } else if pipeline_name == "music6_harmonic" {
+                        flat_from_res(
+                            rust_pyfunc::music6_harmonic::compute_music6_harmonic_full(date),
+                            rust_pyfunc::music6_harmonic::N_FACTORS,
+                            "music6_harmonic",
+                        )
                     } else if pipeline_name == "genedp_d14_ts_tv" {
                         flat_from_res(
                             rust_pyfunc::genedp_d14_ts_tv::compute_genedp_d14_ts_tv_full(date),

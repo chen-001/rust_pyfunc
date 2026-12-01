@@ -1724,6 +1724,18 @@ __all__ = [
     "py_huff5_bit_names",
     "py_huff6_forest",
     "py_huff6_forest_names",
+    "py_music1_micro",
+    "py_music1_micro_names",
+    "py_music2_macro",
+    "py_music2_macro_names",
+    "py_music3_polyphony",
+    "py_music3_polyphony_names",
+    "py_music4_orderbook",
+    "py_music4_orderbook_names",
+    "py_music5_ensemble",
+    "py_music5_ensemble_names",
+    "py_music6_harmonic",
+    "py_music6_harmonic_names",
     "py_genedp_d14_ts_tv",
     "py_genedp_d14_ts_tv_names",
     "py_genedp_d15_score_mat",
@@ -2051,6 +2063,54 @@ def py_huff6_forest(date: int) -> Tuple[List[str], List[float]]:
 
 def py_huff6_forest_names() -> List[str]:
     """py_huff6_forest 的列名（26,480 列）。"""
+    ...
+
+def py_music1_micro(date: int) -> Tuple[List[str], List[float]]:
+    """市场之歌系列一：微观多尺度鼓点全景（30,971 列）。"""
+    ...
+
+def py_music1_micro_names() -> List[str]:
+    """py_music1_micro 的列名（30,971 列）。"""
+    ...
+
+def py_music2_macro(date: int) -> Tuple[List[str], List[float]]:
+    """市场之歌系列二：宏观去共性乐句与多层级交响乐团（31,009 列）。"""
+    ...
+
+def py_music2_macro_names() -> List[str]:
+    """py_music2_macro 的列名（31,009 列）。"""
+    ...
+
+def py_music3_polyphony(date: int) -> Tuple[List[str], List[float]]:
+    """市场之歌系列三：多维双声部复调与跨层镜像背离（31,772 列）。"""
+    ...
+
+def py_music3_polyphony_names() -> List[str]:
+    """py_music3_polyphony 的列名（31,772 列）。"""
+    ...
+
+def py_music4_orderbook(date: int) -> Tuple[List[str], List[float]]:
+    """市场之歌系列四：纯盘口挂单呼吸、价格步进与价差脉动（30,842 列）。"""
+    ...
+
+def py_music4_orderbook_names() -> List[str]:
+    """py_music4_orderbook 的列名（30,842 列）。"""
+    ...
+
+def py_music5_ensemble(date: int) -> Tuple[List[str], List[float]]:
+    """市场之歌系列五：跨股同频小乐队与不同截面邻域规模（30,344 列）。"""
+    ...
+
+def py_music5_ensemble_names() -> List[str]:
+    """py_music5_ensemble 的列名（30,344 列）。"""
+    ...
+
+def py_music6_harmonic(date: int) -> Tuple[List[str], List[float]]:
+    """市场之歌系列六：节奏谐波频谱、高阶三连拍动机词袋与乐章演化（31,706 列）。"""
+    ...
+
+def py_music6_harmonic_names() -> List[str]:
+    """py_music6_harmonic 的列名（31,706 列）。"""
     ...
 
 def py_genedp_d14_ts_tv(date: int) -> Tuple[List[str], List[float]]:
