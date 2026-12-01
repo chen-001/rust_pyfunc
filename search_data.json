@@ -2212,6 +2212,66 @@
     "params": []
   },
   {
+    "name": "py_music1_micro",
+    "description": "<p>单日全市场调试入口（50 线程）：返回 <code>(股票代码, 行优先展平因子值)</code>，每股 <code>N_FACTORS</code> 列</p>",
+    "params": []
+  },
+  {
+    "name": "py_music1_micro_names",
+    "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
+    "name": "py_music2_macro",
+    "description": "<p>单日全市场调试入口（50 线程）：返回 <code>(股票代码, 行优先展平因子值)</code>，每股 <code>N_FACTORS</code> 列</p>",
+    "params": []
+  },
+  {
+    "name": "py_music2_macro_names",
+    "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
+    "name": "py_music3_polyphony",
+    "description": "<p>单日全市场 Python 调试入口（50 线程）：返回 <code>(股票代码, 行优先展平因子值)</code>，每股 <code>N_FACTORS = 31,772</code> 列。</p>",
+    "params": []
+  },
+  {
+    "name": "py_music3_polyphony_names",
+    "description": "<p>返回全部 <code>31,772</code> 个因子列名。</p>",
+    "params": []
+  },
+  {
+    "name": "py_music4_orderbook",
+    "description": "<p>单日全市场 Python 调试入口（50 线程）：返回 <code>(股票代码, 行优先展平因子值)</code>，每股 <code>N_FACTORS</code> 列</p>",
+    "params": []
+  },
+  {
+    "name": "py_music4_orderbook_names",
+    "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
+    "name": "py_music5_ensemble",
+    "description": "<p>单日全市场调试入口（50 线程）：返回 <code>(股票代码, 行优先展平因子值)</code>，每股 <code>N_FACTORS</code> 列</p>",
+    "params": []
+  },
+  {
+    "name": "py_music5_ensemble_names",
+    "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
+    "name": "py_music6_harmonic",
+    "description": "<p>单日全市场调试入口（50 线程）：返回 <code>(股票代码, 行优先展平因子值)</code>，每股 <code>N_FACTORS = 31,706</code> 列。</p>",
+    "params": []
+  },
+  {
+    "name": "py_music6_harmonic_names",
+    "description": "<p>无文档</p>",
+    "params": []
+  },
+  {
     "name": "py_observable_order_from_data",
     "description": "<p>Python 可调用（数组版，供样例/分享用）：\n<code>py_observable_order_from_data(trade_arrays, market_arrays, params=None, with_curvature=True)</code></p>\n<ul>\n<li>trade_arrays：形状 (n, 7) 的 float64 数组，列序\n  [exchtime_us, price, volume, turnover, flag, bid_order, ask_order]\n  （exchtime_us = 原始 Level2 transaction.csv 的 exchtime 列；flag==32 的撤单在这里丢掉）</li>\n<li>market_arrays：形状 (m, 46) 的 float64 数组，列序\n  [exchtime_us, last_prc, volume, turnover, total_ask_vol, total_bid_vol,\n   ask_prc1..ask_prc10, ask_vol1..ask_vol10, bid_prc1..bid_prc10, bid_vol1..bid_vol10]</li>\n<li>params：同 py_compute_observable_order_metrics 的参数字典；with_curvature=False 输出\n  19 统计量口径（50400 列），True 输出 21 统计量口径（52416 列）</li>\n</ul>\n<p>与 pipeline=observable_order 的逐股输出逐位一致。</p>",
     "params": []
